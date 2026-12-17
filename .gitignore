@@ -1,0 +1,31 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments and local Python version pin
+.venv/
+.python-version
+
+# Secrets, tokens, and logs
+.env
+.env.*
+!.env.example
+.mcp_tokens.json
+.tokens_*
+.tmp_*.tmp
+*.log
+*.log.*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.14"
+          - os: macos-latest
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install locked dependencies
+        run: uv sync --locked --dev --python ${{ matrix.python-version }}
+
+      - name: Run Ruff lint
+        run: uv run --no-sync ruff check src tests
+
+      - name: Run Pyright typecheck
+        run: uv run --no-sync pyright
+
+      - name: Run Pytest suite
+        run: uv run --no-sync pytest -v
+
+      - name: Validate PowerShell launcher AST syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          $tokens = $null
+          foreach ($script in @('start.ps1', 'install-tray-shortcut.ps1')) {
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | Format-Table -AutoSize
+              throw "PowerShell syntax error in $script"
+            }
+          }
+          Write-Host "PowerShell AST syntax OK"
+
+      - name: Validate start.sh syntax and LF line endings
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash -n start.sh
+          if grep -q $'\r' start.sh; then
+            echo "start.sh contains CRLF line endings" >&2
+            exit 1
+          fi
+          echo "start.sh syntax and LF endings OK"

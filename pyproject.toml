@@ -1,0 +1,63 @@
+[project]
+name = "gemini-local-mcp"
+version = "0.1.0"
+description = "Single-user OAuth 2.1 + sandboxed Streamable HTTP & stdio MCP server for local Git repositories"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "TheDragoNax" }
+]
+requires-python = ">=3.12"
+classifiers = [
+    "Private :: Do Not Upload",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "mcp>=2.3.0",
+    "pathspec>=0.12.1",
+    "pillow>=11.0.0; sys_platform == 'win32'",
+    "pystray>=0.19.5; sys_platform == 'win32'",
+    "python-multipart>=0.0.20",
+    "uvicorn>=0.34.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/TheDragoNax/gemini-local-mcp"
+Repository = "https://github.com/TheDragoNax/gemini-local-mcp"
+Issues = "https://github.com/TheDragoNax/gemini-local-mcp/issues"
+
+[project.scripts]
+gemini-local-mcp = "gemini_local_mcp.server:main"
+
+[project.gui-scripts]
+gemini-local-mcp-tray = "gemini_local_mcp.tray:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+reportMissingTypeStubs = false

@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "deny": [
+      ".env*",
+      "secrets/",
+      "*.pem",
+      "*.key",
+      "*.p12",
+      "*.pfx",
+      "*.kdbx",
+      "*.tfstate*",
+      "*.tfvars",
+      "*.jks",
+      "*.keystore",
+      "*.ovpn"
+    ]
+  }
+}
