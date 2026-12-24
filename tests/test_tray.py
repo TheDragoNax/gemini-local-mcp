@@ -419,7 +419,10 @@ def test_crash_recovery_on_server_exit_funnel_exit_and_health_failures(
             assert ["tailscale", "funnel", "--https=8443", "off"] in funnel_off_cmds
             assert len(notifications) == 1
             title, msg = notifications[0]
-            assert "mcp-audit.log" in msg
+            if mode == "funnel_exit":
+                assert "mcp-stderr.log" in msg
+            else:
+                assert "mcp-stderr.log" in msg and "mcp-audit.log" in msg
             for secret in (TEST_SECRET_ID, TEST_SECRET_KEY, TEST_PASSPHRASE):
                 assert secret not in title
                 assert secret not in msg
@@ -551,12 +554,14 @@ def test_build_tray_menu_windows(tmp_path: Path) -> None:
         on_quit=noop,
     )
     items = list(menu.items)
-    assert len(items) == 13
+    assert len(items) == 14
     assert items[4] is pystray.Menu.SEPARATOR
     assert items[5].text == "Switch Target Repo..."
     assert items[6].text == "Copy MCP Endpoint URL"
     assert items[7] is pystray.Menu.SEPARATOR
-    assert items[11] is pystray.Menu.SEPARATOR
+    assert items[8].text == "Open Audit Log"
+    assert items[9].text == "Open Stderr Log"
+    assert items[12] is pystray.Menu.SEPARATOR
 
     # Header disabled; Start enabled in STOPPED; Stop disabled in STOPPED
     assert items[0].enabled is False

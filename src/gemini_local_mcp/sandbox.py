@@ -8,7 +8,7 @@ import threading
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pathspec
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
 DENIED_DIR_NAMES = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__"})
 DENIED_FILE_NAMES = frozenset(
@@ -44,7 +44,7 @@ PROTECTED_AGENT_DIRS = frozenset({".agents", ".agent"})
 SKILL_READ_PREFIXES = (".agents/skills/", ".agent/skills/", ".agents/rules/", ".agent/rules/")
 
 
-class SandboxError(ToolError, ValueError):
+class SandboxError(ToolError, ResourceError, ValueError):
     """Raised when a requested path or file operation violates sandbox policy."""
 
 

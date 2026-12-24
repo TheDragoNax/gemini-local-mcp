@@ -61,7 +61,7 @@ from .tools import EditHunk, register_tools
 try:
     PACKAGE_VERSION = _package_version("gemini-local-mcp")
 except PackageNotFoundError:
-    PACKAGE_VERSION = "0.1.0"
+    PACKAGE_VERSION = "0.1.1"
 
 
 def _configure_mcp_logging() -> None:

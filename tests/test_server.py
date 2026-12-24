@@ -20,13 +20,15 @@ from urllib.parse import parse_qs, quote, urlsplit
 import httpx
 import pytest
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedResourceError
 from mcp.types import CallToolResult, TextContent
 
 from gemini_local_mcp import sandbox as sandbox_mod
 from gemini_local_mcp import server as server_mod
+from gemini_local_mcp import tools as tools_mod
 from gemini_local_mcp.audit import AuditLogger
 from gemini_local_mcp.config import FileLockRegistry
+from gemini_local_mcp.git_ops import _extract_diff_section_paths, _unquote_git_path
 from gemini_local_mcp.server import (
     MAX_FILE_BYTES,
     MAX_SLICEABLE_FILE_BYTES,
@@ -2472,10 +2474,14 @@ async def test_tool_schemas_resources_prompts_and_sandbox(
     for denied_uri in (
         "repo://file/.env",
         "repo://file/secrets/api.json",
-        "repo://file/../outside.txt",
     ):
-        with pytest.raises((ResourceError, SandboxError, ValueError)):
+        with pytest.raises(SandboxError) as exc_info:
             await mcp.read_resource(denied_uri)
+        assert not isinstance(exc_info.value, UnexpectedResourceError)
+
+    with pytest.raises(ResourceError) as exc_info:
+        await mcp.read_resource("repo://file/../outside.txt")
+    assert not isinstance(exc_info.value, UnexpectedResourceError)
 
     prompts = await mcp.list_prompts()
     assert {p.name for p in prompts} == {"orient_repo", "review_changes"}
@@ -2712,3 +2718,210 @@ async def test_version_sync_and_atomic_write_posix_mode_preservation(
             },
         )
         assert stat.S_IMODE(fresh.stat().st_mode) != 0o600 or (sandbox_mod._current_umask() & 0o077) == 0o077
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_mode", ["default", "python_only"])
+@pytest.mark.parametrize("bad_glob", ["!*.py", " !*.py", "-g", "--hidden"])
+async def test_search_rejects_negation_and_flag_globs_both_backends(
+    backend_mode: str,
+    bad_glob: str,
+    monkeypatch: pytest.MonkeyPatch,
+    server_config: ServerConfig,
+    target_repo: Path,
+) -> None:
+    if backend_mode == "python_only":
+        real_which = shutil.which
+        monkeypatch.setattr(
+            tools_mod.shutil,
+            "which",
+            lambda name: None if name == "rg" else real_which(name),
+        )
+    mcp, _, _ = create_server(server_config)
+    with pytest.raises((ToolError, ValueError), match="Invalid include_glob pattern"):
+        await mcp.call_tool(
+            "search_codebase",
+            {"pattern": "alpha", "include_glob": bad_glob},
+        )
+
+
+@pytest.mark.anyio
+async def test_search_rg_passes_no_pcre2_no_config_and_equals_glob(
+    monkeypatch: pytest.MonkeyPatch,
+    server_config: ServerConfig,
+    target_repo: Path,
+) -> None:
+    captured_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd and cmd[0] == "rg":
+            captured_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+        return real_run(cmd, **kw)
+
+    _git_run(target_repo, "init")
+    real_which = shutil.which
+    monkeypatch.setattr(tools_mod.shutil, "which", lambda name: "rg" if name == "rg" else real_which(name))
+    monkeypatch.setattr(tools_mod.subprocess, "run", _fake_run)
+
+    mcp, _, _ = create_server(server_config)
+    await mcp.call_tool("search_codebase", {"pattern": "hello", "include_glob": "*.py"})
+    assert captured_cmds
+    rg_cmd = captured_cmds[0]
+    assert "--no-config" in rg_cmd
+    assert "--no-pcre2" in rg_cmd
+    assert "--glob=*.py" in rg_cmd
+
+
+def test_git_unquote_and_extract_diff_section_paths() -> None:
+    q = chr(34)
+    bs = chr(92)
+    assert _unquote_git_path(f"{q}secrets/foo{bs}{q}bar.pem{q}") == 'secrets/foo"bar.pem'
+    assert _unquote_git_path(f"{q}a{bs}{bs}{bs}{q}b{q}") == 'a/"b'
+    assert _unquote_git_path(f"{q}dir{bs}tfile.txt{q}") == "dir\tfile.txt"
+    assert _unquote_git_path(f"{q}caf{bs}303{bs}251.py{q}") == "café.py"
+
+    assert _extract_diff_section_paths(
+        "diff --git a/secrets/my key.pem b/secrets/my key.pem\nnew file mode 100644\n"
+    ) == ["secrets/my key.pem"]
+    assert _extract_diff_section_paths(
+        "diff --git a/foo b/key.pem b/foo b/key.pem\nnew file mode 100644\n"
+    ) == ["foo b/key.pem"]
+    assert _extract_diff_section_paths(
+        f"diff --git {q}a/secrets/foo{bs}{q}bar.pem{q} {q}b/secrets/foo{bs}{q}bar.pem{q}\nnew file mode 100644\n"
+    ) == ['secrets/foo"bar.pem', 'secrets/foo"bar.pem']
+    assert _extract_diff_section_paths(
+        f"diff --git unparseable-header\nBinary files {q}a/secrets/foo{bs}{q}bar.pem{q} and {q}b/secrets/foo{bs}{q}bar.pem{q} differ\n"
+    ) == ['secrets/foo"bar.pem', 'secrets/foo"bar.pem']
+
+
+@pytest.mark.anyio
+async def test_git_diff_redacts_spaced_denied_path_and_fails_closed_on_unparseable_header(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    default_permissions_file: Path,
+) -> None:
+    repo = tmp_path / "diff_redact_repo"
+    repo.mkdir()
+    _git_run(repo, "init")
+    _git_run(repo, "config", "user.email", "dev@example.com")
+    _git_run(repo, "config", "user.name", "Dev User")
+    (repo / "secrets").mkdir()
+    spaced = repo / "secrets" / "my key.pem"
+    spaced.write_text("secret-v1\n", encoding="utf-8")
+    _git_run(repo, "add", "secrets/my key.pem")
+    _git_run(repo, "commit", "-m", "init")
+    spaced.write_text("secret-v2\n", encoding="utf-8")
+
+    cfg = ServerConfig(
+        public_base_url=TEST_PUBLIC_URL,
+        public_host="mcp-local.example.com",
+        resource_url=f"{TEST_PUBLIC_URL}/mcp",
+        mcp_port=8765,
+        allowed_project_root=repo.resolve(),
+        oauth_client_id=TEST_CLIENT_ID,
+        oauth_client_secret=TEST_CLIENT_SECRET,
+        owner_approval_passphrase=TEST_PASSPHRASE,
+        token_store_path=tmp_path / ".diff_redact_tokens.json",
+        permissions_path=default_permissions_file,
+    )
+    mcp, _, _ = create_server(cfg)
+    diff_out = await _call_text(mcp, "git_diff", {"include_untracked": False})
+    assert "secret-v2" not in diff_out
+    assert diff_out == "(no viewable differences; protected paths omitted)"
+
+    # Simulate an unparseable diff header -> must fail closed and omit the section
+    monkeypatch.setattr(
+        tools_mod,
+        "_run_git",
+        lambda *_args, **_kw: subprocess.CompletedProcess(
+            ["git", "diff"],
+            0,
+            stdout="diff --git garbage-header-without-paths\n+LEAKED_SECRET\n",
+            stderr="",
+        ),
+    )
+    fail_closed_out = await _call_text(mcp, "git_diff", {"include_untracked": False})
+    assert "LEAKED_SECRET" not in fail_closed_out
+    assert fail_closed_out == "(no viewable differences; protected paths omitted)"
+
+
+def test_token_store_lru_eviction_preserves_active_refresh_token_and_dcr_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gemini_local_mcp.auth import _sha256_hex
+
+    store_path = tmp_path / ".lru_tokens.json"
+    clock = [1_800_000_000]
+    monkeypatch.setattr("gemini_local_mcp.auth.time.time", lambda: float(clock[0]))
+
+    store = TokenStore(store_path)
+    refresh_tokens: list[str] = []
+    for idx in range(5):
+        clock[0] += 10
+        store.persist_approved_client(
+            {
+                "client_id": f"dcr-{idx}",
+                "client_name": f"Client {idx}",
+                "redirect_uris": ["http://127.0.0.1:9999/cb"],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "created_at": clock[0],
+            }
+        )
+        _, rt, _ = store.issue_initial_tokens(
+            client_id=f"dcr-{idx}",
+            scopes=["mcp:local"],
+            resource=f"{TEST_PUBLIC_URL}/mcp",
+        )
+        assert rt is not None
+        refresh_tokens.append(rt)
+
+    # Refresh the oldest token (dcr-0) so its last_used_at is newest
+    clock[0] += 100
+    refreshed = store.refresh_access_token(
+        refresh_token=refresh_tokens[0],
+        client_id="dcr-0",
+        requested_resource=f"{TEST_PUBLIC_URL}/mcp",
+    )
+    assert refreshed is not None
+    t0_last_used = clock[0]
+
+    # Issue a 6th refresh token -> idle dcr-1 must be evicted, active dcr-0 kept
+    clock[0] += 10
+    store.issue_initial_tokens(
+        client_id="dcr-5",
+        scopes=["mcp:local"],
+        resource=f"{TEST_PUBLIC_URL}/mcp",
+    )
+    raw = json.loads(store_path.read_text(encoding="utf-8"))
+    assert len(raw["refresh_tokens"]) == 5
+    assert _sha256_hex(refresh_tokens[0]) in raw["refresh_tokens"]
+    assert _sha256_hex(refresh_tokens[1]) not in raw["refresh_tokens"]
+    assert raw["registered_clients"]["dcr-0"]["last_used_at"] == t0_last_used
+
+
+@pytest.mark.anyio
+async def test_propose_or_edit_file_skips_write_on_noop(
+    server_config: ServerConfig, target_repo: Path
+) -> None:
+    target = target_repo / "noop.txt"
+    target.write_text("unchanged line\n", encoding="utf-8")
+    old_ts = time.time() - 10.0
+    os.utime(target, (old_ts, old_ts))
+    before_mtime_ns = target.stat().st_mtime_ns
+
+    mcp, _, _ = create_server(server_config)
+    result = await _call_text(
+        mcp,
+        "propose_or_edit_file",
+        {
+            "path": "noop.txt",
+            "old_text": "unchanged line",
+            "new_text": "unchanged line",
+            "dry_run": False,
+        },
+    )
+    assert result.startswith("APPLIED:\n(no changes)")
+    assert target.stat().st_mtime_ns == before_mtime_ns

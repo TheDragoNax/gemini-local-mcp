@@ -305,6 +305,7 @@ def _search_with_rg(
         rg_exe,
         "--json",
         "--no-config",
+        "--no-pcre2",
         "--no-follow",
         "--hidden",
         "--glob",
@@ -316,7 +317,7 @@ def _search_with_rg(
         cmd.append("-F")
     cmd.append("-s" if case_sensitive else "-i")
     if include_glob:
-        cmd.extend(["-g", include_glob])
+        cmd.append(f"--glob={include_glob}")
     if context_lines > 0:
         cmd.extend(["-C", str(context_lines)])
     cmd.extend(["--", pattern, search_root_rel])
@@ -866,7 +867,11 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
         if offset < 0:
             raise SandboxError("offset must be >= 0.")
         cleaned_glob = include_glob.strip().replace("\\", "/")
-        if len(cleaned_glob) > 200 or ".." in cleaned_glob.split("/") or cleaned_glob.startswith("/"):
+        if (
+            len(cleaned_glob) > 200
+            or ".." in cleaned_glob.split("/")
+            or cleaned_glob.startswith(("/", "!", "-"))
+        ):
             raise SandboxError("Invalid include_glob pattern.")
 
         policy = _get_policy("search_codebase")
@@ -1001,6 +1006,7 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
 
         with runtime.file_locks.acquire(target):
             exists = target.exists()
+            raw: bytes | None = None
             if exists:
                 if not target.is_file():
                     raise SandboxError("Target path exists and is not a regular file.")
@@ -1066,6 +1072,23 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
                 return f"DRY RUN (no changes written):\n{diff_text}"
 
             target = _resolve_safe_path(project_root, path, allow_missing_leaf=True, policy=policy)
+            if exists and raw is not None and updated_bytes == raw:
+                if _is_reparse_or_symlink(target.parent) or (
+                    target.parent.resolve(strict=True) != project_root
+                    and not target.parent.resolve(strict=True).is_relative_to(project_root)
+                ):
+                    raise SandboxError("Target parent directory must not escape project root via symlink or junction.")
+                if target.exists() and _is_reparse_or_symlink(target):
+                    raise SandboxError("Symlink or junction targets are not allowed.")
+                runtime.audit.log(
+                    "TOOL_WRITE",
+                    tool="propose_or_edit_file",
+                    path=rel_posix,
+                    created=False,
+                    duration_ms=_duration_ms(started),
+                )
+                return f"APPLIED:\n{diff_text}"
+
             target.parent.mkdir(parents=True, exist_ok=True)
             if _is_reparse_or_symlink(target.parent) or (
                 target.parent.resolve(strict=True) != project_root
@@ -1187,7 +1210,7 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
                 if not section.strip():
                     continue
                 touched = _extract_diff_section_paths(section)
-                if any(policy.is_denied(p, is_dir=False) for p in touched):
+                if not touched or any(policy.is_denied(p, is_dir=False) for p in touched):
                     omitted += 1
                     continue
                 safe_sections.append(section)

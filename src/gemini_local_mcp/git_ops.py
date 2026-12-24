@@ -94,10 +94,49 @@ def _validate_git_path(project_root: Path, path: str, policy: PermissionsPolicy)
     return resolved.relative_to(project_root).as_posix()
 
 
+_GIT_C_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": 0x5C,
+    '"': 0x22,
+}
+
+
 def _unquote_git_path(raw: str) -> str:
     cleaned = raw.strip()
     if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
-        cleaned = cleaned[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        inner = cleaned[1:-1]
+        buf = bytearray()
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch != "\\" or i + 1 >= n:
+                buf.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+            nxt = inner[i + 1]
+            if nxt in "01234567":
+                oct_digits = nxt
+                j = i + 2
+                while j < n and j < i + 4 and inner[j] in "01234567":
+                    oct_digits += inner[j]
+                    j += 1
+                buf.append(int(oct_digits, 8) & 0xFF)
+                i = j
+                continue
+            mapped = _GIT_C_ESCAPES.get(nxt)
+            if mapped is not None:
+                buf.append(mapped)
+            else:
+                buf.extend(nxt.encode("utf-8"))
+            i += 2
+        return buf.decode("utf-8", errors="replace").replace("\\", "/")
     return cleaned.replace("\\", "/")
 
 
@@ -106,16 +145,44 @@ def _extract_diff_section_paths(section: str) -> list[str]:
     lines = section.splitlines()
     if lines and lines[0].startswith("diff --git "):
         rest = lines[0][len("diff --git ") :]
-        match = re.match(r'^("?a/[^"]+"?|a/\S+)\s+("?b/[^"]+"?|b/\S+)$', rest)
-        if match:
-            for grp in (match.group(1), match.group(2)):
+        quoted_match = (
+            re.match(r'^("(?:\\.|[^"\\])+")\s+("(?:\\.|[^"\\])+")$', rest)
+            or re.match(r'^("(?:\\.|[^"\\])+")\s+(b/.+)$', rest)
+            or re.match(r'^(a/.+?)\s+("(?:\\.|[^"\\])+")$', rest)
+        )
+        if quoted_match:
+            for grp in (quoted_match.group(1), quoted_match.group(2)):
                 unq = _unquote_git_path(grp)
                 if unq.startswith(("a/", "b/")):
                     paths.append(unq[2:])
+        elif rest.startswith("a/"):
+            mid = (len(rest) - 1) // 2
+            if len(rest) >= 5 and len(rest) % 2 == 1 and rest[mid : mid + 3] == " b/" and rest[2:mid] == rest[mid + 3 :]:
+                paths.append(rest[2:mid].replace("\\", "/"))
+            elif " b/" in rest:
+                left, right = rest.split(" b/", 1)
+                if left.startswith("a/"):
+                    paths.append(left[2:].replace("\\", "/"))
+                if right:
+                    paths.append(right.replace("\\", "/"))
 
     for line in lines[1:]:
         if line.startswith("@@ "):
             break
+        if line.startswith("Binary files ") and line.endswith(" differ"):
+            bin_rest = line[len("Binary files ") : -len(" differ")]
+            bin_match = (
+                re.match(r'^("(?:\\.|[^"\\])+")\s+and\s+("(?:\\.|[^"\\])+")$', bin_rest)
+                or re.match(r'^("(?:\\.|[^"\\])+"|/dev/null|a/.+?)\s+and\s+("(?:\\.|[^"\\])+"|/dev/null|b/.+)$', bin_rest)
+            )
+            if bin_match:
+                for grp in (bin_match.group(1), bin_match.group(2)):
+                    if grp == "/dev/null":
+                        continue
+                    unq = _unquote_git_path(grp)
+                    if unq.startswith(("a/", "b/")):
+                        paths.append(unq[2:])
+            continue
         for prefix in ("rename from ", "rename to ", "copy from ", "copy to "):
             if line.startswith(prefix):
                 paths.append(_unquote_git_path(line[len(prefix) :]))

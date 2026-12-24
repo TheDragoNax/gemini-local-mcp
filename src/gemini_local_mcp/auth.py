@@ -238,7 +238,14 @@ class TokenStore:
     def _cap_bucket(bucket: dict[str, Any], limit: int) -> dict[str, Any]:
         if len(bucket) <= limit:
             return bucket
-        ordered = sorted(bucket.items(), key=lambda item: int(item[1].get("created_at", 0)), reverse=True)
+        ordered = sorted(
+            bucket.items(),
+            key=lambda item: (
+                int(item[1].get("last_used_at", item[1].get("created_at", 0))),
+                int(item[1].get("created_at", 0)),
+            ),
+            reverse=True,
+        )
         return dict(ordered[:limit])
 
     def _prune_expired(self, now: int) -> None:
@@ -285,6 +292,7 @@ class TokenStore:
         with self._lock:
             self._reload_if_changed()
             clients = self._data.setdefault("registered_clients", {})
+            created_at_val = int(client_record.get("created_at", int(time.time())))
             clients[client_id] = {
                 "client_id": client_id,
                 "client_name": str(client_record.get("client_name", "MCP Client")),
@@ -292,7 +300,8 @@ class TokenStore:
                 "token_endpoint_auth_method": str(client_record.get("token_endpoint_auth_method", "none")),
                 "grant_types": list(client_record.get("grant_types", ["authorization_code", "refresh_token"])),
                 "client_secret_hash": client_record.get("client_secret_hash"),
-                "created_at": int(client_record.get("created_at", int(time.time()))),
+                "created_at": created_at_val,
+                "last_used_at": int(client_record.get("last_used_at", created_at_val)),
             }
             self._prune_expired(int(time.time()))
             self._save()
@@ -328,6 +337,7 @@ class TokenStore:
                 "resource": resource,
                 "refresh_token_hash": refresh_hash,
                 "created_at": now,
+                "last_used_at": now,
                 "expires_at": now + ACCESS_TOKEN_TTL_SECONDS,
             }
             if refresh_token is not None and refresh_hash is not None:
@@ -336,8 +346,12 @@ class TokenStore:
                     "scopes": list(scopes),
                     "resource": resource,
                     "created_at": now,
+                    "last_used_at": now,
                     "expires_at": now + REFRESH_TOKEN_TTL_SECONDS,
                 }
+            registered = self._data.get("registered_clients", {}).get(client_id)
+            if isinstance(registered, dict):
+                registered["last_used_at"] = now
             self._prune_expired(now)
             self._save()
         return access_token, refresh_token, ACCESS_TOKEN_TTL_SECONDS
@@ -399,6 +413,7 @@ class TokenStore:
                 minted_scopes = granted_scopes
 
             # Keep non-rotating persistent refresh token and extend its 30-day expiry.
+            rec["last_used_at"] = now
             rec["expires_at"] = now + REFRESH_TOKEN_TTL_SECONDS
             new_access_token = secrets.token_urlsafe(32)
             self._data["access_tokens"][_sha256_hex(new_access_token)] = {
@@ -407,8 +422,12 @@ class TokenStore:
                 "resource": bound_resource,
                 "refresh_token_hash": refresh_hash,
                 "created_at": now,
+                "last_used_at": now,
                 "expires_at": now + ACCESS_TOKEN_TTL_SECONDS,
             }
+            registered = self._data.get("registered_clients", {}).get(client_id)
+            if isinstance(registered, dict):
+                registered["last_used_at"] = now
             self._prune_expired(now)
             self._save()
         return new_access_token, refresh_token, ACCESS_TOKEN_TTL_SECONDS, minted_scopes

@@ -867,7 +867,7 @@ class BridgeController:
 
                 if not ready:
                     raise PreflightError(
-                        f"Timed out waiting for /health on port {mcp_port}. Check mcp-audit.log."
+                        f"Timed out waiting for /health on port {mcp_port}. Check mcp-stderr.log / mcp-audit.log."
                     )
 
                 fnl_proc: subprocess.Popen[Any] = subprocess.Popen(
@@ -903,7 +903,7 @@ class BridgeController:
                 funnel_rc = fnl_proc.poll()
                 if funnel_rc is not None:
                     raise PreflightError(
-                        f"Tailscale Funnel exited prematurely (code {funnel_rc}). Check mcp-audit.log."
+                        f"Tailscale Funnel exited prematurely (code {funnel_rc}). Check mcp-stderr.log."
                     )
 
                 with self._state_lock:
@@ -964,13 +964,13 @@ class BridgeController:
             server_rc = server_proc.poll() if server_proc is not None else -1
             if server_rc is not None:
                 failure_reason = (
-                    f"MCP server exited unexpectedly (code {server_rc}). Check mcp-audit.log."
+                    f"MCP server exited unexpectedly (code {server_rc}). Check mcp-stderr.log / mcp-audit.log."
                 )
             else:
                 funnel_rc = funnel_proc.poll() if funnel_proc is not None else -1
                 if funnel_rc is not None:
                     failure_reason = (
-                        f"Tailscale Funnel exited unexpectedly (code {funnel_rc}). Check mcp-audit.log."
+                        f"Tailscale Funnel exited unexpectedly (code {funnel_rc}). Check mcp-stderr.log."
                     )
                 else:
                     now = time.monotonic()
@@ -982,7 +982,7 @@ class BridgeController:
                             consecutive_failures += 1
                             if consecutive_failures >= WATCHER_MAX_HEALTH_FAILURES:
                                 failure_reason = (
-                                    "MCP server failed 3 consecutive /health checks. Check mcp-audit.log."
+                                    "MCP server failed 3 consecutive /health checks. Check mcp-stderr.log / mcp-audit.log."
                                 )
 
             if failure_reason is None:
@@ -1139,7 +1139,7 @@ def format_status_header(snapshot: BridgeSnapshot) -> str:
     if snapshot.state == BridgeState.STOPPING:
         return "Status: Stopping..."
     if snapshot.state == BridgeState.ERROR:
-        return "Status: Error (see mcp-audit.log)"
+        return "Status: Error (see mcp-stderr.log / mcp-audit.log)"
     return "Status: Stopped"
 
 
@@ -1173,6 +1173,7 @@ def build_tray_menu(
     on_quit: Callable[[Any, Any], None],
     on_switch_repo: Callable[[Any, Any], None] | None = None,
     on_copy_url: Callable[[Any, Any], None] | None = None,
+    on_open_stderr: Callable[[Any, Any], None] | None = None,
 ) -> Any:
     """Construct the tray context menu with lifecycle, repo switcher, clipboard, and config actions."""
     if sys.platform != "win32":
@@ -1183,6 +1184,7 @@ def build_tray_menu(
 
     switch_cb = on_switch_repo or _noop
     copy_cb = on_copy_url or _noop
+    stderr_cb = on_open_stderr or _noop
     return pystray.Menu(
         pystray.MenuItem(
             lambda _: format_status_header(controller.snapshot),
@@ -1213,6 +1215,7 @@ def build_tray_menu(
         pystray.MenuItem("Copy MCP Endpoint URL", copy_cb),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open Audit Log", on_open_audit),
+        pystray.MenuItem("Open Stderr Log", stderr_cb),
         pystray.MenuItem("Open .env", on_open_env),
         pystray.MenuItem("Open permissions.json", on_open_permissions),
         pystray.Menu.SEPARATOR,
@@ -1345,6 +1348,9 @@ def main(argv: list[str] | None = None) -> int:
     def on_open_audit(_icon: Any, _item: Any) -> None:
         _open_or_notify(repo_root / "mcp-audit.log", ensure_exists=True)
 
+    def on_open_stderr(_icon: Any, _item: Any) -> None:
+        _open_or_notify(repo_root / "mcp-stderr.log", ensure_exists=True)
+
     def on_open_env(_icon: Any, _item: Any) -> None:
         _open_or_notify(repo_root / ".env", ensure_exists=False)
 
@@ -1377,6 +1383,7 @@ def main(argv: list[str] | None = None) -> int:
             on_quit=on_quit,
             on_switch_repo=on_switch_repo,
             on_copy_url=on_copy_url,
+            on_open_stderr=on_open_stderr,
         ),
     )
     icon_holder["icon"] = icon
