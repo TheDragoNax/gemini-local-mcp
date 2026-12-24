@@ -2495,12 +2495,17 @@ async def test_tool_schemas_resources_prompts_and_sandbox(
 
 @pytest.mark.anyio
 async def test_live_socket_streamable_http_client_e2e(server_config: ServerConfig) -> None:
+    import importlib.metadata
     import socket
 
     import httpx2
     import uvicorn
     from mcp import ClientSession
+    from mcp.client.oauth import BearerAuth
     from mcp.client.streamable_http import streamable_http_client
+
+    mcp_version_parts = tuple(int(part) for part in importlib.metadata.version("mcp").split(".")[:2])
+    assert mcp_version_parts >= (2, 4)
 
     store = TokenStore(server_config.token_store_path)
     access_tok, _, _ = store.issue_initial_tokens(
@@ -2529,7 +2534,7 @@ async def test_live_socket_streamable_http_client_e2e(server_config: ServerConfi
             await asyncio.sleep(0.02)
 
         async with httpx2.AsyncClient(
-            headers={"Authorization": f"Bearer {access_tok}"}
+            auth=BearerAuth(access_tok, allow_insecure_http=True)
         ) as auth_http_client:
             async with streamable_http_client(
                 f"http://127.0.0.1:{port}/mcp",
@@ -2925,3 +2930,245 @@ async def test_propose_or_edit_file_skips_write_on_noop(
     )
     assert result.startswith("APPLIED:\n(no changes)")
     assert target.stat().st_mtime_ns == before_mtime_ns
+
+
+@pytest.mark.anyio
+async def test_stricter_host_origin_duplicate_headers_forwarded_host_and_cors_method(
+    server_config: ServerConfig,
+) -> None:
+    from collections.abc import MutableMapping
+
+    app = create_app(server_config)
+
+    async def _raw_asgi_request(
+        method: str,
+        path: str,
+        headers: list[tuple[bytes, bytes]],
+    ) -> tuple[int, dict[str, str]]:
+        sent = False
+        status_code = 0
+        resp_headers: dict[str, str] = {}
+
+        async def receive() -> MutableMapping[str, Any]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                for k, v in message.get("headers", []):
+                    resp_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 55000),
+            "server": ("127.0.0.1", 8765),
+        }
+        await app(scope, receive, send)
+        return status_code, resp_headers
+
+    async with _run_lifespan(app):
+        # 1. Duplicate Host headers -> 421
+        st, _ = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [(b"host", b"mcp-local.example.com"), (b"host", b"evil.example.com")],
+        )
+        assert st == 421
+
+        # 2. Untrusted X-Forwarded-Host -> 421; allowlisted X-Forwarded-Host -> 200
+        st, _ = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [(b"host", b"127.0.0.1:8765"), (b"x-forwarded-host", b"evil.example.com")],
+        )
+        assert st == 421
+        st, _ = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [
+                (b"host", b"127.0.0.1:8765"),
+                (b"x-forwarded-host", b"mcp-local.example.com, evil.example.com"),
+            ],
+        )
+        assert st == 421
+        st, _ = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [
+                (b"host", b"127.0.0.1:8765"),
+                (b"x-forwarded-host", b"upstream-proxy.internal, mcp-local.example.com"),
+            ],
+        )
+        assert st == 200
+        st, _ = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [(b"host", b"127.0.0.1:8765"), (b"x-forwarded-host", b"mcp-local.example.com")],
+        )
+        assert st == 200
+
+        # 3. Duplicate Origin headers, Origin: null, and Origin with path/userinfo -> 403
+        st, _ = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [
+                (b"host", b"mcp-local.example.com"),
+                (b"origin", b"http://localhost:6274"),
+                (b"origin", b"https://evil.example"),
+            ],
+        )
+        assert st == 403
+        for bad_origin in (
+            b"null",
+            b"http://localhost:6274/path",
+            b"http://user:pass@localhost:6274",
+        ):
+            st, _ = await _raw_asgi_request(
+                "GET",
+                "/health",
+                [(b"host", b"mcp-local.example.com"), (b"origin", bad_origin)],
+            )
+            assert st == 403
+
+        # 4. IPv6 loopback Host and Origin are accepted
+        st, hdrs = await _raw_asgi_request(
+            "GET",
+            "/health",
+            [(b"host", b"[::1]:8765"), (b"origin", b"http://[::1]:6274")],
+        )
+        assert st == 200
+        assert hdrs.get("access-control-allow-origin") == "http://[::1]:6274"
+
+        # 5. Disallowed CORS preflight Access-Control-Request-Method -> 405
+        for bad_method in (b"TRACE", b"PUT"):
+            st, hdrs = await _raw_asgi_request(
+                "OPTIONS",
+                "/mcp",
+                [
+                    (b"host", b"mcp-local.example.com"),
+                    (b"origin", b"http://localhost:6274"),
+                    (b"access-control-request-method", bad_method),
+                ],
+            )
+            assert st == 405
+            assert "access-control-allow-origin" not in hdrs
+
+
+@pytest.mark.anyio
+async def test_mcp_client_oauth_app_dcr_file_store_and_rfc9207_e2e(
+    server_config: ServerConfig,
+    tmp_path: Path,
+) -> None:
+    import secrets
+
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.oauth import FileOAuthStore, OAuthApp
+    from mcp.client.streamable_http import streamable_http_client
+
+    app = create_app(server_config)
+    store_dir = tmp_path / "client_oauth_store"
+    store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    oauth_store = FileOAuthStore(
+        store_dir,
+        encryption_key=secrets.token_hex(32),
+    )
+
+    def _http_factory() -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
+
+    seen_iss: list[str] = []
+    denied_checked = False
+
+    async def _approve_handler(user_auth: Any, challenge: Any) -> None:
+        nonlocal denied_checked
+        if not denied_checked:
+            denied_checked = True
+            deny_req = await user_auth.start_authorization(challenge, session_id="test-session-deny")
+            async with _http_factory() as browser_client:
+                deny_get = await browser_client.get(deny_req.url)
+                assert deny_get.status_code == 200
+                deny_nonce = _extract_csrf_nonce(deny_get.text)
+                deny_post = await browser_client.post(
+                    f"{TEST_PUBLIC_URL}/oauth/authorize",
+                    data={
+                        "csrf_nonce": deny_nonce,
+                        "decision": "deny",
+                    },
+                    follow_redirects=False,
+                )
+                assert deny_post.status_code == 302
+                deny_query = parse_qs(urlsplit(deny_post.headers["location"]).query)
+                assert deny_query.get("error") == ["access_denied"]
+                assert deny_query.get("iss") == [TEST_PUBLIC_URL]
+
+        session_id = "test-session-1"
+        auth_req = await user_auth.start_authorization(challenge, session_id=session_id)
+        async with _http_factory() as browser_client:
+            get_resp = await browser_client.get(auth_req.url)
+            assert get_resp.status_code == 200
+            nonce = _extract_csrf_nonce(get_resp.text)
+            post_resp = await browser_client.post(
+                f"{TEST_PUBLIC_URL}/oauth/authorize",
+                data={
+                    "csrf_nonce": nonce,
+                    "decision": "approve",
+                    "passphrase": TEST_PASSPHRASE,
+                },
+                follow_redirects=False,
+            )
+            assert post_resp.status_code == 302
+            callback_url = post_resp.headers["location"]
+            seen_iss.extend(parse_qs(urlsplit(callback_url).query).get("iss", []))
+        await oauth_app.finish_authorization(callback_url, user_id="owner", session_id=session_id)
+
+    oauth_app = OAuthApp(
+        "gemini-local-mcp-test-client",
+        store=oauth_store,
+        redirect_uri="http://127.0.0.1:9911/{issuer_hash}/callback",
+        authorization_handler=_approve_handler,
+        http_client_factory=_http_factory,
+    )
+    user_auth = oauth_app.auth(f"{TEST_PUBLIC_URL}/mcp", user_id="owner")
+
+    async with _run_lifespan(app):
+        # Verify discovery advertises RFC 9207 issuer parameter support
+        async with _http_factory() as meta_client:
+            meta = await meta_client.get(f"{TEST_PUBLIC_URL}/.well-known/oauth-authorization-server")
+            assert meta.status_code == 200
+            assert meta.json()["authorization_response_iss_parameter_supported"] is True
+
+        # Drive full DCR + PKCE S256 + RFC 9207 iss + encrypted FileOAuthStore via mcp.client.oauth
+        await user_auth.authorize()
+        assert denied_checked is True
+        assert seen_iss == [TEST_PUBLIC_URL]
+        assert (store_dir / "oauth.sqlite3").is_file()
+
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            auth=user_auth,
+        ) as authed_http:
+            async with streamable_http_client(
+                f"{TEST_PUBLIC_URL}/mcp",
+                http_client=authed_http,
+                terminate_on_close=False,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    init_res = await session.initialize()
+                    assert init_res.server_info.name == "gemini-local-mcp"
+                    read_res = await session.call_tool("read_project_file", {"path": "README.md"})
+                    assert not read_res.is_error
+                    assert "# Target Repo" in str(read_res.content[0])

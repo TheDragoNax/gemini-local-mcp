@@ -24,7 +24,16 @@ if sys.platform == "win32":
     from ctypes import wintypes
 
     import pystray
+    import pywintypes
+    import win32api
+    import win32con
+    import win32job
     from PIL import Image, ImageDraw
+else:
+    pywintypes = None
+    win32api = None
+    win32con = None
+    win32job = None
 
 from .audit import _restrict_file_permissions
 from .config import DOTENV_LINE_RE as CONFIG_DOTENV_LINE_RE
@@ -36,6 +45,9 @@ from .server import (
     SERVER_REPO_ROOT,
     load_permissions_deny,
 )
+
+_STDLIB_POPEN = subprocess.Popen
+_PROCESS_SUSPEND_RESUME = 0x0800
 
 VALID_FUNNEL_PORTS = frozenset({443, 8443, 10000})
 DEFAULT_FUNNEL_PORT = 443
@@ -58,8 +70,6 @@ SECRET_ENV_KEYS = frozenset(
 )
 
 ERROR_ALREADY_EXISTS = 183
-JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 
 
 class BridgeState(Enum):
@@ -147,106 +157,147 @@ class SingleInstanceMutex:
         self._handle = None
 
 
-if sys.platform == "win32":
-
-    class _IO_COUNTERS(ctypes.Structure):
-        _fields_ = [
-            ("ReadOperationCount", ctypes.c_uint64),
-            ("WriteOperationCount", ctypes.c_uint64),
-            ("OtherOperationCount", ctypes.c_uint64),
-            ("ReadTransferCount", ctypes.c_uint64),
-            ("WriteTransferCount", ctypes.c_uint64),
-            ("OtherTransferCount", ctypes.c_uint64),
-        ]
-
-    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-            ("IoInfo", _IO_COUNTERS),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
+def _resume_windows_pid(pid: int) -> None:
+    """Resume a process spawned with CREATE_SUSPENDED using NtResumeProcess."""
+    if sys.platform != "win32" or win32api is None or pywintypes is None:
+        return
+    try:
+        proc_handle = win32api.OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
+    except pywintypes.error as exc:
+        raise ctypes.WinError(exc.winerror) from exc
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_long]
+        ntdll.RtlNtStatusToDosError.restype = ctypes.c_ulong
+        status = int(ntdll.NtResumeProcess(ctypes.c_void_p(int(proc_handle))))
+    finally:
+        win32api.CloseHandle(proc_handle)
+    if status < 0:
+        raise ctypes.WinError(int(ntdll.RtlNtStatusToDosError(status)))
 
 
 class ProcessJobObject:
-    """Win32 Job Object configured with KILL_ON_JOB_CLOSE for child cleanup."""
+    """Native pywin32 Job Object configured with KILL_ON_JOB_CLOSE for deterministic tree cleanup."""
 
     def __init__(self) -> None:
-        self._handle: int | None = None
+        self._job: Any | None = None
         if sys.platform != "win32":
             return
+        self._ensure_job()
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel32.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-        ]
-        kernel32.SetInformationJobObject.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
-        handle = kernel32.CreateJobObjectW(None, None)
-        if not handle:
-            return
-
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(
-            handle,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-        if not ok:
-            kernel32.CloseHandle(handle)
-            return
-        self._handle = int(handle)
-
-    def assign_process(self, proc: Any) -> None:
-        if sys.platform != "win32" or self._handle is None:
-            return
-        proc_handle = getattr(proc, "_handle", None)
-        if proc_handle is None:
-            return
+    def _ensure_job(self) -> Any | None:
+        if sys.platform != "win32" or win32job is None or win32api is None or pywintypes is None:
+            return None
+        if self._job is not None:
+            return self._job
+        job = None
         try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-            kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-            kernel32.AssignProcessToJobObject(
-                wintypes.HANDLE(self._handle),
-                wintypes.HANDLE(int(proc_handle)),
-            )
+            job = win32job.CreateJobObject(None, "")
+            if not job:
+                return None
+            info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+            info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+            self._job = job
+            return job
+        except pywintypes.error:
+            if job is not None:
+                try:
+                    win32api.CloseHandle(job)
+                except pywintypes.error:
+                    pass
+            return None
+
+    def assign_process(self, proc: Any) -> bool:
+        if sys.platform != "win32" or win32job is None or win32api is None or win32con is None or pywintypes is None:
+            return False
+        job = self._ensure_job()
+        if job is None:
+            return False
+
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                proc_handle = win32api.OpenProcess(
+                    win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
+                    False,
+                    pid,
+                )
+            except pywintypes.error:
+                proc_handle = None
+            if proc_handle is not None:
+                try:
+                    win32job.AssignProcessToJobObject(job, proc_handle)
+                    return True
+                except pywintypes.error:
+                    return False
+                finally:
+                    try:
+                        win32api.CloseHandle(proc_handle)
+                    except pywintypes.error:
+                        pass
+
+        raw_handle = getattr(proc, "_handle", None)
+        if raw_handle is None:
+            return False
+        try:
+            win32job.AssignProcessToJobObject(job, int(raw_handle))
+            return True
         except Exception:
             # Non-fatal if OS/nested job restricts assignment; stop()/atexit still clean up.
+            return False
+
+    def spawn_process(self, cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+        """Spawn a process assigned to the Job Object before resuming (so children inherit membership)."""
+        if sys.platform != "win32" or win32con is None or subprocess.Popen is not _STDLIB_POPEN:
+            proc = subprocess.Popen(cmd, **kwargs)
+            self.assign_process(proc)
+            return proc
+
+        if self._ensure_job() is None:
+            return subprocess.Popen(cmd, **kwargs)
+
+        base_flags = int(kwargs.get("creationflags", 0)) | win32con.CREATE_NO_WINDOW
+        suspended_kwargs = {**kwargs, "creationflags": base_flags | win32con.CREATE_SUSPENDED}
+        proc = subprocess.Popen(cmd, **suspended_kwargs)
+        try:
+            self.assign_process(proc)
+            _resume_windows_pid(int(proc.pid))
+            return proc
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            fallback_proc = subprocess.Popen(cmd, **{**kwargs, "creationflags": base_flags})
+            self.assign_process(fallback_proc)
+            return fallback_proc
+
+    def terminate(self, exit_code: int = 1) -> None:
+        if sys.platform != "win32" or self._job is None or win32job is None or pywintypes is None:
+            return
+        try:
+            win32job.TerminateJobObject(self._job, exit_code)
+        except pywintypes.error:
             pass
 
     def close(self) -> None:
-        if sys.platform != "win32" or self._handle is None:
+        if sys.platform != "win32" or self._job is None or win32api is None or pywintypes is None:
             return
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        kernel32.CloseHandle(wintypes.HANDLE(self._handle))
-        self._handle = None
+        job = self._job
+        self._job = None
+        if win32job is not None:
+            try:
+                win32job.TerminateJobObject(job, 1)
+            except pywintypes.error:
+                pass
+        try:
+            win32api.CloseHandle(job)
+        except pywintypes.error:
+            pass
 
 
 def parse_env_file(env_path: Path) -> dict[str, str]:
@@ -825,17 +876,33 @@ class BridgeController:
 
                 rotate_stderr_log_if_needed(stderr_log_path)
                 audit_fh = open(stderr_log_path, "ab")
-                srv_proc: subprocess.Popen[Any] = subprocess.Popen(
-                    [python_exe, "-m", "gemini_local_mcp"],
-                    cwd=str(self.repo_root),
-                    env=child_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=audit_fh,
-                    **_no_window_kwargs(),
+                spawn_fn: Callable[..., subprocess.Popen[Any]] | None = getattr(
+                    self._job_object, "spawn_process", None
                 )
-                server_proc = srv_proc
-                self._job_object.assign_process(srv_proc)
+                server_cmd = [python_exe, "-m", "gemini_local_mcp"]
+                if callable(spawn_fn):
+                    srv_proc: subprocess.Popen[Any] = spawn_fn(
+                        server_cmd,
+                        cwd=str(self.repo_root),
+                        env=child_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=audit_fh,
+                        **_no_window_kwargs(),
+                    )
+                    server_proc = srv_proc
+                else:
+                    srv_proc = subprocess.Popen(
+                        server_cmd,
+                        cwd=str(self.repo_root),
+                        env=child_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=audit_fh,
+                        **_no_window_kwargs(),
+                    )
+                    server_proc = srv_proc
+                    self._job_object.assign_process(srv_proc)
 
                 deadline = time.monotonic() + self._startup_health_timeout
                 ready = False
@@ -870,21 +937,33 @@ class BridgeController:
                         f"Timed out waiting for /health on port {mcp_port}. Check mcp-stderr.log / mcp-audit.log."
                     )
 
-                fnl_proc: subprocess.Popen[Any] = subprocess.Popen(
-                    [
-                        tailscale_exe,
-                        "funnel",
-                        f"--https={funnel_port}",
-                        f"http://127.0.0.1:{mcp_port}",
-                    ],
-                    cwd=str(self.repo_root),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=audit_fh,
-                    **_no_window_kwargs(),
-                )
-                funnel_proc = fnl_proc
-                self._job_object.assign_process(fnl_proc)
+                funnel_cmd = [
+                    tailscale_exe,
+                    "funnel",
+                    f"--https={funnel_port}",
+                    f"http://127.0.0.1:{mcp_port}",
+                ]
+                if callable(spawn_fn):
+                    fnl_proc: subprocess.Popen[Any] = spawn_fn(
+                        funnel_cmd,
+                        cwd=str(self.repo_root),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=audit_fh,
+                        **_no_window_kwargs(),
+                    )
+                    funnel_proc = fnl_proc
+                else:
+                    fnl_proc = subprocess.Popen(
+                        funnel_cmd,
+                        cwd=str(self.repo_root),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=audit_fh,
+                        **_no_window_kwargs(),
+                    )
+                    funnel_proc = fnl_proc
+                    self._job_object.assign_process(fnl_proc)
                 funnel_started = True
 
                 if self._funnel_settle_seconds > 0:

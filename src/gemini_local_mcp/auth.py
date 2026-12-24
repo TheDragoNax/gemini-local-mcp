@@ -64,8 +64,16 @@ ALLOWED_DCR_AUTH_METHODS = frozenset({"none", "client_secret_post", "client_secr
 
 NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 CORS_ALLOW_METHODS = "GET, POST, DELETE, OPTIONS"
+CORS_ALLOW_METHODS_SET = frozenset({"GET", "POST", "DELETE", "OPTIONS"})
 CORS_ALLOW_HEADERS = "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id"
 CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate"
+
+
+def _has_unsafe_header_chars(value: str) -> bool:
+    """Return True if a security header is empty, whitespace-padded, or contains control/whitespace chars."""
+    if not value or value != value.strip():
+        return True
+    return any(ord(ch) < 33 or ord(ch) == 127 for ch in value)
 
 
 def _sha256_hex(value: str) -> str:
@@ -722,11 +730,30 @@ class LocalTokenVerifier(TokenVerifier):
 
 
 class HostSecurityASGIWrapper:
-    """Enforce Host/Origin checks and tight CORS across HTTP routes and stamp audit request_id."""
+    """Enforce strict Host/X-Forwarded-Host/Origin checks and tight CORS across HTTP routes."""
 
-    def __init__(self, app: ASGIApp, settings: TransportSecuritySettings) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        settings: TransportSecuritySettings,
+        *,
+        audit: AuditLogger | None = None,
+    ) -> None:
         self.app = app
         self.security = TransportSecurityMiddleware(settings)
+        self.audit = audit
+
+    def _emit_reject(self, *, status_code: int, reason: str, scope: Scope) -> None:
+        fields = {
+            "status_code": status_code,
+            "reason": reason,
+            "method": str(scope.get("method", "")),
+            "path": str(scope.get("path", "")),
+        }
+        if self.audit is not None:
+            self.audit.log("TRANSPORT_SECURITY_REJECTED", **fields)
+        else:
+            audit_log("TRANSPORT_SECURITY_REJECTED", **fields)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -736,22 +763,79 @@ class HostSecurityASGIWrapper:
         token = request_id_var.set(secrets.token_hex(8))
         try:
             request = Request(scope, receive)
-            host = request.headers.get("host")
-            if not self.security._validate_host(host):
-                response = Response("Invalid Host header", status_code=421)
-                await response(scope, receive, send)
-                return
-            origin = request.headers.get("origin")
-            if not self.security._validate_origin(origin):
-                response = Response("Invalid Origin header", status_code=403)
-                await response(scope, receive, send)
+            validation_error = await self.security.validate_request(request, is_post=False)
+            if validation_error is not None:
+                reason = "invalid_host" if validation_error.status_code == 421 else "invalid_origin"
+                self._emit_reject(status_code=validation_error.status_code, reason=reason, scope=scope)
+                await validation_error(scope, receive, send)
                 return
 
-            if (
-                origin is not None
-                and scope.get("method") == "OPTIONS"
-                and request.headers.get("access-control-request-method")
-            ):
+            origin: str | None = request.headers.get("origin")
+            if self.security.settings.enable_dns_rebinding_protection:
+                if self.security.settings.validate_host:
+                    host = request.headers.get("host")
+                    if host is None or _has_unsafe_header_chars(host):
+                        self._emit_reject(status_code=421, reason="malformed_host", scope=scope)
+                        response = Response("Invalid Host header", status_code=421)
+                        await response(scope, receive, send)
+                        return
+                    xfh_headers = request.headers.getlist("x-forwarded-host")
+                    if xfh_headers:
+                        xfh_tokens: list[str] = []
+                        malformed_xfh = False
+                        for xfh_header in xfh_headers:
+                            parts = [part.strip() for part in xfh_header.split(",")]
+                            if not parts or any(not part or _has_unsafe_header_chars(part) for part in parts):
+                                malformed_xfh = True
+                                break
+                            xfh_tokens.extend(parts)
+
+                        peer_ip = (
+                            _normalize_ip(request.client.host)
+                            if request.client and request.client.host
+                            else None
+                        )
+                        tokens_to_check = (
+                            [xfh_tokens[-1]]
+                            if (peer_ip is not None and peer_ip.is_loopback and xfh_tokens)
+                            else xfh_tokens
+                        )
+                        if malformed_xfh or not tokens_to_check or any(
+                            not self.security._validate_host(tok) for tok in tokens_to_check
+                        ):
+                            self._emit_reject(
+                                status_code=421, reason="invalid_forwarded_host", scope=scope
+                            )
+                            response = Response("Invalid X-Forwarded-Host header", status_code=421)
+                            await response(scope, receive, send)
+                            return
+
+                if origin is not None and self.security.settings.validate_origin:
+                    if _has_unsafe_header_chars(origin):
+                        self._emit_reject(status_code=403, reason="malformed_origin", scope=scope)
+                        response = Response("Invalid Origin header", status_code=403)
+                        await response(scope, receive, send)
+                        return
+                    parsed_origin = urlsplit(origin)
+                    if (
+                        parsed_origin.username is not None
+                        or parsed_origin.password is not None
+                        or parsed_origin.path not in ("", "/")
+                        or parsed_origin.query != ""
+                        or parsed_origin.fragment != ""
+                    ):
+                        self._emit_reject(status_code=403, reason="malformed_origin", scope=scope)
+                        response = Response("Invalid Origin header", status_code=403)
+                        await response(scope, receive, send)
+                        return
+
+            acrm = request.headers.get("access-control-request-method")
+            if origin is not None and scope.get("method") == "OPTIONS" and acrm is not None:
+                if acrm.strip().upper() not in CORS_ALLOW_METHODS_SET:
+                    self._emit_reject(status_code=405, reason="disallowed_cors_method", scope=scope)
+                    response = Response("Disallowed CORS preflight method", status_code=405)
+                    await response(scope, receive, send)
+                    return
                 response = Response(
                     status_code=204,
                     headers={
@@ -1162,6 +1246,7 @@ def register_oauth_routes(
                 "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
                 "code_challenge_methods_supported": ["S256"],
                 "scopes_supported": list(SUPPORTED_SCOPES),
+                "authorization_response_iss_parameter_supported": True,
             }
         )
 
@@ -1355,7 +1440,7 @@ def register_oauth_routes(
         decision = str(form.get("decision", ""))
         if decision != "approve":
             _emit_audit("OAUTH_AUTHORIZE_DENIED", client_id=ctx["client_id"])
-            err_params = {"error": "access_denied"}
+            err_params = {"error": "access_denied", "iss": config.public_base_url}
             if ctx.get("state"):
                 err_params["state"] = str(ctx["state"])
             return RedirectResponse(
@@ -1425,7 +1510,7 @@ def register_oauth_routes(
             }
         )
         _emit_audit("OAUTH_CODE_ISSUED", client_id=client_id, scopes=granted_scopes)
-        redirect_params = {"code": code}
+        redirect_params = {"code": code, "iss": config.public_base_url}
         if ctx.get("state"):
             redirect_params["state"] = str(ctx["state"])
         return RedirectResponse(

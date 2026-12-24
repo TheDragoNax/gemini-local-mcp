@@ -699,3 +699,124 @@ def test_tray_main_exits_cleanly_on_non_windows(
 
     assert tray.main([]) == 1
     assert "./start.sh" in capsys.readouterr().err
+
+
+def test_native_windows_job_object_suspend_assign_resume_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class _FakeWin32Error(Exception):
+        def __init__(self, winerror: int = 5) -> None:
+            super().__init__(f"winerror={winerror}")
+            self.winerror = winerror
+
+    class _FakePyWinTypes:
+        error = _FakeWin32Error
+
+    class _FakeWin32Con:
+        CREATE_NO_WINDOW = 0x08000000
+        CREATE_SUSPENDED = 0x00000004
+        PROCESS_SET_QUOTA = 0x0100
+        PROCESS_TERMINATE = 0x0001
+
+    class _FakeWin32Job:
+        JobObjectExtendedLimitInformation = 9
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+        def CreateJobObject(self, _sa: Any, _name: str) -> int:
+            events.append("create_job")
+            return 777
+
+        def QueryInformationJobObject(self, _job: int, _cls: int) -> dict[str, Any]:
+            return {"BasicLimitInformation": {"LimitFlags": 0}}
+
+        def SetInformationJobObject(self, _job: int, _cls: int, info: dict[str, Any]) -> None:
+            assert info["BasicLimitInformation"]["LimitFlags"] & self.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            events.append("configure_job")
+
+        def AssignProcessToJobObject(self, job: int, proc_handle: int) -> None:
+            events.append(f"assign:{job}:{proc_handle}")
+
+        def TerminateJobObject(self, job: int, code: int) -> None:
+            events.append(f"terminate:{job}:{code}")
+
+    class _FakeWin32Api:
+        def OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:
+            events.append(f"open:{pid}")
+            return 900 + pid
+
+        def CloseHandle(self, handle: int) -> None:
+            events.append(f"close:{handle}")
+
+    class _FakeProc:
+        def __init__(self, pid: int, flags: int) -> None:
+            self.pid = pid
+            self.flags = flags
+            self._handle = 500 + pid
+            self.terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    spawned: list[_FakeProc] = []
+
+    def _fake_popen(cmd: list[str], **kw: Any) -> _FakeProc:
+        flags = int(kw.get("creationflags", 0))
+        events.append(f"popen:suspended={bool(flags & _FakeWin32Con.CREATE_SUSPENDED)}")
+        proc = _FakeProc(pid=10 + len(spawned), flags=flags)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(tray.sys, "platform", "win32")
+    monkeypatch.setattr(tray, "pywintypes", _FakePyWinTypes())
+    monkeypatch.setattr(tray, "win32con", _FakeWin32Con())
+    monkeypatch.setattr(tray, "win32job", _FakeWin32Job())
+    monkeypatch.setattr(tray, "win32api", _FakeWin32Api())
+    monkeypatch.setattr(tray, "_STDLIB_POPEN", _fake_popen)
+    monkeypatch.setattr(tray.subprocess, "Popen", _fake_popen)
+
+    resume_calls: list[int] = []
+    monkeypatch.setattr(tray, "_resume_windows_pid", lambda pid: resume_calls.append(pid) or events.append(f"resume:{pid}"))
+
+    job = tray.ProcessJobObject()
+    proc = job.spawn_process(["python.exe", "-c", "pass"])
+    assert proc.pid == 10
+    assert resume_calls == [10]
+    assert events.index("popen:suspended=True") < events.index("assign:777:910") < events.index("resume:10")
+
+    job.close()
+    assert "terminate:777:1" in events
+    assert "close:777" in events
+
+    # Fallback: if resume raises OSError, terminate suspended process and respawn unsuspended
+    def _fail_resume(_pid: int) -> None:
+        raise OSError("resume blocked")
+
+    monkeypatch.setattr(tray, "_resume_windows_pid", _fail_resume)
+    fallback_proc = job.spawn_process(["python.exe", "-c", "pass"])
+    assert spawned[1].terminated is True
+    assert fallback_proc is spawned[2]
+    assert not (spawned[2].flags & _FakeWin32Con.CREATE_SUSPENDED)
+    job.close()
+
+
+def test_real_windows_job_object_terminates_child_on_close() -> None:
+    if sys.platform != "win32":
+        pytest.skip("Real Win32 Job Object smoke test runs on Windows")
+
+    job = tray.ProcessJobObject()
+    proc = job.spawn_process([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert proc.poll() is None
+        job.close()
+        rc = proc.wait(timeout=3.0)
+        assert rc is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        job.close()

@@ -17,11 +17,12 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "mcp>=2.3.0",
+    "mcp>=2.4.0",
     "pathspec>=0.12.1",
     "pillow>=11.0.0; sys_platform == 'win32'",
     "pystray>=0.19.5; sys_platform == 'win32'",
     "python-multipart>=0.0.20",
+    "pywin32>=311; sys_platform == 'win32'",
     "uvicorn>=0.34.0",
 ]
 

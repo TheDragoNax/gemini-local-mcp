@@ -10,7 +10,6 @@ from importlib.metadata import version as _package_version
 from pathlib import Path
 
 import uvicorn
-from mcp.server.auth.routes import create_protected_resource_routes
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -117,8 +116,18 @@ def _create_server_with_runtime(
             resource_server_url=AnyHttpUrl(config.resource_url),
             # Both mcp:local and mcp:read are accepted on /mcp; write tools enforce mcp:local.
             required_scopes=None,
+            scopes_supported=list(SUPPORTED_SCOPES),
             validate_token_resource=True,
         )
+
+    runtime = ServerRuntime(
+        config=config,
+        permissions=permissions,
+        audit=audit,
+        file_locks=FileLockRegistry(),
+        token_store=store,
+        flow_state=state,
+    )
 
     mcp = MCPServer(
         name="gemini-local-mcp",
@@ -128,15 +137,6 @@ def _create_server_with_runtime(
         instructions=SERVER_INSTRUCTIONS,
         auth=auth_settings,
         token_verifier=verifier,
-    )
-
-    runtime = ServerRuntime(
-        config=config,
-        permissions=permissions,
-        audit=audit,
-        file_locks=FileLockRegistry(),
-        token_store=store,
-        flow_state=state,
     )
 
     if config.transport_mode != "stdio" and store is not None and state is not None:
@@ -187,18 +187,24 @@ def create_app(
         [
             "http://127.0.0.1:*",
             "http://localhost:*",
+            "http://[::1]:*",
             "http://127.0.0.1",
             "http://localhost",
+            "http://[::1]",
         ]
     )
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
+        validate_host=True,
+        validate_origin=True,
         allowed_hosts=[
             config.public_host,
             "127.0.0.1:*",
             "localhost:*",
+            "[::1]:*",
             "127.0.0.1",
             "localhost",
+            "[::1]",
         ],
         allowed_origins=allowed_origins,
     )
@@ -208,19 +214,7 @@ def create_app(
         transport_security=transport_security,
         host="127.0.0.1",
     )
-    starlette_app.router.routes[:] = [
-        r
-        for r in starlette_app.router.routes
-        if getattr(r, "path", None) != "/.well-known/oauth-protected-resource/mcp"
-    ]
-    starlette_app.router.routes.extend(
-        create_protected_resource_routes(
-            resource_url=AnyHttpUrl(config.resource_url),
-            authorization_servers=[AnyHttpUrl(config.public_base_url)],
-            scopes_supported=list(SUPPORTED_SCOPES),
-        )
-    )
-    secured_app = HostSecurityASGIWrapper(starlette_app, transport_security)
+    secured_app = HostSecurityASGIWrapper(starlette_app, transport_security, audit=runtime.audit)
     return _AuditLifecycleWrapper(secured_app, runtime.audit)
 
 
