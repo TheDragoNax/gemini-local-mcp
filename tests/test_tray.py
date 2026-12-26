@@ -820,3 +820,330 @@ def test_real_windows_job_object_terminates_child_on_close() -> None:
             proc.kill()
             proc.wait(timeout=2.0)
         job.close()
+
+
+def test_watch_loop_stop_race_does_not_overwrite_stopped_or_notify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server_root, _ = _make_fake_workspace(tmp_path)
+    monkeypatch.setattr(tray, "lock_sensitive_files", lambda *_: None)
+    monkeypatch.setattr(tray.shutil, "which", lambda name: "tailscale")
+
+    spawned: list[_FakePopen] = []
+    notifications: list[tuple[str, str]] = []
+    teardown_entered = threading.Event()
+    release_teardown = threading.Event()
+
+    def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["status", "--json"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"BackendState": "Running"}), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def fake_popen(cmd: list[str], **kw: Any) -> _FakePopen:
+        proc = _FakePopen(cmd)
+        spawned.append(proc)
+        return proc
+
+    health_calls = iter([False, True])
+    monkeypatch.setattr(tray.subprocess, "run", fake_run)
+    monkeypatch.setattr(tray.subprocess, "Popen", fake_popen)
+
+    controller = tray.BridgeController(
+        repo_root=server_root,
+        on_notify=lambda t, m: notifications.append((t, m)),
+        probe_health_fn=lambda *_: next(health_calls, True),
+        startup_health_interval=0.01,
+        watcher_process_interval=0.01,
+        funnel_settle_seconds=0.01,
+        job_object=_DummyJobObject(),  # type: ignore[arg-type]
+    )
+    orig_teardown = controller._teardown_resources
+
+    def blocking_teardown(**kwargs: Any) -> None:
+        if threading.current_thread().name == "gemini-local-mcp-watcher":
+            teardown_entered.set()
+            release_teardown.wait(timeout=3.0)
+        orig_teardown(**kwargs)
+
+    controller._teardown_resources = blocking_teardown  # type: ignore[method-assign]
+
+    assert controller.start(wait_for_tailscale=False) is True
+    watcher = controller._watcher_thread
+    assert watcher is not None
+    # Trigger watcher crash handling while holding teardown open.
+    spawned[0].returncode = 1
+    assert teardown_entered.wait(timeout=2.0)
+
+    stop_thread = threading.Thread(target=controller.stop, daemon=True)
+    stop_thread.start()
+    stop_thread.join(timeout=2.5)
+    # Release watcher teardown after stop() invalidated the session.
+    release_teardown.set()
+    watcher.join(timeout=2.0)
+    stop_thread.join(timeout=2.0)
+
+    assert controller.snapshot.state == tray.BridgeState.STOPPED
+    assert notifications == []
+
+
+def test_process_job_object_unassigned_tracking_and_kill_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeWin32Error(Exception):
+        def __init__(self, winerror: int = 5) -> None:
+            super().__init__(f"winerror={winerror}")
+            self.winerror = winerror
+
+    class _FakePyWinTypes:
+        error = _FakeWin32Error
+
+    class _FakeWin32Con:
+        CREATE_NO_WINDOW = 0x08000000
+        CREATE_SUSPENDED = 0x00000004
+        PROCESS_SET_QUOTA = 0x0100
+        PROCESS_TERMINATE = 0x0001
+
+    class _FakeWin32Job:
+        JobObjectExtendedLimitInformation = 9
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+        def CreateJobObject(self, _sa: Any, _name: str) -> int:
+            return 888
+
+        def QueryInformationJobObject(self, _job: int, _cls: int) -> dict[str, Any]:
+            return {"BasicLimitInformation": {"LimitFlags": 0}}
+
+        def SetInformationJobObject(self, _job: int, _cls: int, _info: dict[str, Any]) -> None:
+            return None
+
+        def AssignProcessToJobObject(self, _job: int, _proc_handle: int) -> None:
+            raise _FakeWin32Error(5)
+
+        def TerminateJobObject(self, _job: int, _code: int) -> None:
+            return None
+
+    class _FakeWin32Api:
+        def OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:
+            return 1000 + pid
+
+        def CloseHandle(self, _handle: int) -> None:
+            return None
+
+    spawned: list[_FakePopen] = []
+
+    def _fake_popen(cmd: list[str], **kw: Any) -> _FakePopen:
+        proc = _FakePopen(cmd, hang_on_wait=True)
+        proc.pid = 20 + len(spawned)  # type: ignore[attr-defined]
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(tray.sys, "platform", "win32")
+    monkeypatch.setattr(tray, "pywintypes", _FakePyWinTypes())
+    monkeypatch.setattr(tray, "win32con", _FakeWin32Con())
+    monkeypatch.setattr(tray, "win32job", _FakeWin32Job())
+    monkeypatch.setattr(tray, "win32api", _FakeWin32Api())
+    monkeypatch.setattr(tray, "_STDLIB_POPEN", _fake_popen)
+    monkeypatch.setattr(tray.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(tray, "_resume_windows_pid", lambda _pid: None)
+
+    job = tray.ProcessJobObject()
+    assert isinstance(job._lock, type(threading.RLock()))
+    proc = job.spawn_process(["python.exe", "-c", "pass"])
+    assert proc is spawned[0]
+    assert len(job._unassigned_procs) == 1
+    job.close()
+    assert spawned[0].terminated is True
+    assert spawned[0].killed is True
+    assert job._unassigned_procs == []
+
+    # When resume fails on a hung suspended process, kill() fallback must fire.
+    monkeypatch.setattr(tray, "_resume_windows_pid", lambda _pid: (_ for _ in ()).throw(OSError("resume fail")))
+    fallback_proc = job.spawn_process(["python.exe", "-c", "pass"])
+    assert spawned[1].terminated is True
+    assert spawned[1].killed is True
+    assert fallback_proc is spawned[2]
+    job.close()
+    assert spawned[2].killed is True
+
+
+def test_single_instance_mutex_null_handle_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Win32 mutex test runs on Windows")
+
+    import ctypes
+
+    class _FakeFn:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    class _FakeKernel32:
+        def __init__(self, handle: int) -> None:
+            self.CreateMutexW = _FakeFn(lambda _sa, _own, _name: handle)
+            self.CloseHandle = _FakeFn(lambda _h: 1)
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: _FakeKernel32(0))
+    monkeypatch.setattr(ctypes, "set_last_error", lambda _err: None)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+
+    mutex = tray.SingleInstanceMutex()
+    assert mutex.acquire() is False
+    assert mutex.last_error == 5
+    assert "error 5" in capsys.readouterr().err
+
+    # main() returns 1 on CreateMutexW failure and 0 on ERROR_ALREADY_EXISTS.
+    assert tray.main([]) == 1
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: _FakeKernel32(42))
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: tray.ERROR_ALREADY_EXISTS)
+    assert tray.main([]) == 0
+
+
+def test_update_repo_name_if_idle_and_switch_repo_state_safety(tmp_path: Path) -> None:
+    server_root, _ = _make_fake_workspace(tmp_path)
+    controller = tray.BridgeController(repo_root=server_root, job_object=_DummyJobObject())  # type: ignore[arg-type]
+
+    assert controller.update_repo_name_if_idle("repo-a") is True
+    assert controller.snapshot.repo_name == "repo-a"
+
+    controller._set_state(tray.BridgeState.ERROR, error_message="boom")
+    assert controller.update_repo_name_if_idle("repo-b") is True
+    assert controller.snapshot.repo_name == "repo-b"
+    assert controller.snapshot.error_message is None
+
+    for busy_state in (tray.BridgeState.STARTING, tray.BridgeState.RUNNING, tray.BridgeState.STOPPING):
+        controller._set_state(busy_state)
+        assert controller.update_repo_name_if_idle("should-not-apply") is False
+        assert controller.snapshot.repo_name == "repo-b"
+
+
+def test_strict_get_mcp_endpoint_url_and_port_normalization(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+
+    env_path.write_text("PUBLIC_BASE_URL=https://devbox.tail1234.ts.net:443\n", encoding="utf-8")
+    assert tray.get_mcp_endpoint_url(tmp_path) == "https://devbox.tail1234.ts.net/mcp"
+
+    env_path.write_text("PUBLIC_BASE_URL=https://devbox.tail1234.ts.net:8443\n", encoding="utf-8")
+    assert tray.get_mcp_endpoint_url(tmp_path) == "https://devbox.tail1234.ts.net:8443/mcp"
+
+    for bad_url in (
+        "HTTPS://YOUR-MACHINE.YOUR-TAILNET.TS.NET",
+        "https://a.ts.net?foo=bar",
+        "https://user:pass@a.ts.net",
+        "https://a.ts.net#frag",
+        "https://a.ts.net extra",
+        "https://a.ts.net:99999",
+        "https://a.ts.net:abc",
+        "https://a.ts.net/path",
+        "https://a.ts.net/",
+    ):
+        env_path.write_text(f"PUBLIC_BASE_URL={bad_url}\n", encoding="utf-8")
+        with pytest.raises(tray.PreflightError):
+            tray.get_mcp_endpoint_url(tmp_path)
+
+
+def test_copy_text_to_clipboard_retries_open_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Win32 clipboard retry test runs on Windows")
+
+    import ctypes
+
+    attempts = 0
+    freed: list[int] = []
+    closed = 0
+
+    class _FakeFn:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    class _FakeKernel32:
+        def __init__(self) -> None:
+            self.GlobalAlloc = _FakeFn(lambda _flags, _size: 0xBEEF)
+            self.GlobalFree = _FakeFn(lambda h: freed.append(h) or 0)
+            self.GlobalLock = _FakeFn(lambda _h: 0x1000)
+            self.GlobalUnlock = _FakeFn(lambda _h: 1)
+
+    class _FakeUser32:
+        def __init__(self) -> None:
+            def _open(_hwnd: Any) -> int:
+                nonlocal attempts
+                attempts += 1
+                return 1 if attempts >= 3 else 0
+
+            def _close() -> int:
+                nonlocal closed
+                closed += 1
+                return 1
+
+            self.OpenClipboard = _FakeFn(_open)
+            self.EmptyClipboard = _FakeFn(lambda: 1)
+            self.SetClipboardData = _FakeFn(lambda _fmt, _h: 0xBEEF)
+            self.CloseClipboard = _FakeFn(_close)
+
+    k32 = _FakeKernel32()
+    u32 = _FakeUser32()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **_kw: k32 if name == "kernel32" else u32)
+    monkeypatch.setattr(ctypes, "memmove", lambda *_args: None)
+    monkeypatch.setattr(tray.time, "sleep", lambda _s: None)
+
+    tray.copy_text_to_clipboard("https://example.ts.net/mcp")
+    assert attempts == 3
+    assert freed == []
+    assert closed == 1
+
+
+def test_format_status_header_includes_sanitized_truncated_error() -> None:
+    short = tray.BridgeSnapshot(state=tray.BridgeState.ERROR, error_message="Port 8765 busy")
+    assert tray.format_status_header(short) == "Status: Error — Port 8765 busy"
+
+    long_msg = "Failure " + ("x" * 120)
+    rendered = tray.format_status_header(tray.BridgeSnapshot(state=tray.BridgeState.ERROR, error_message=long_msg))
+    assert rendered.startswith("Status: Error — ")
+    assert rendered.endswith("...")
+    assert len(rendered) <= len("Status: Error — ") + 72
+
+    empty = tray.BridgeSnapshot(state=tray.BridgeState.ERROR, error_message=None)
+    assert "mcp-stderr.log" in tray.format_status_header(empty)
+
+
+def test_parse_env_file_missing_utf8_bom_and_lock_delegation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server_root, target_repo = _make_fake_workspace(tmp_path)
+    missing_env = tmp_path / "missing" / ".env"
+    with pytest.raises(tray.PreflightError, match="Missing .env"):
+        tray.parse_env_file(missing_env)
+
+    # UTF-8 BOM in .env must be stripped cleanly during update_env_project_root
+    env_path = server_root / ".env"
+    env_path.write_bytes(b"\xef\xbb\xbf" + env_path.read_bytes())
+    locked_paths: list[Path] = []
+    monkeypatch.setattr(tray, "_restrict_file_permissions", lambda p: locked_paths.append(Path(p)))
+
+    second_repo = tmp_path / "bom-target"
+    second_repo.mkdir()
+    (second_repo / ".git").mkdir()
+    tray.update_env_project_root(env_path, second_repo, server_root)
+    raw_after = env_path.read_bytes()
+    assert not raw_after.startswith(b"\xef\xbb\xbf")
+    assert tray.parse_env_file(env_path)["ALLOWED_PROJECT_ROOT"] == second_repo.resolve().as_posix()
+
+    audit_log = server_root / "mcp-audit.log"
+    stderr_log = server_root / "mcp-stderr.log"
+    locked_paths.clear()
+    tray.lock_sensitive_files(env_path, audit_log, stderr_log)
+    assert audit_log.exists()
+    assert stderr_log.exists()
+    assert locked_paths == [env_path, audit_log, stderr_log]
+    assert target_repo.exists()

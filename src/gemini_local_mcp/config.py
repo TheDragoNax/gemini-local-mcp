@@ -120,7 +120,7 @@ def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
     parsed: dict[str, str] = {}
     if not dotenv_path.is_file():
         return parsed
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -128,9 +128,15 @@ def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
         if not match:
             continue
         key, val = match.group(1), match.group(2).strip()
-        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
-            val = val[1:-1]
-        parsed[key] = val
+        if val.startswith(('"', "'")):
+            quote_char = val[0]
+            close_idx = val.find(quote_char, 1)
+            if close_idx != -1:
+                trailing = val[close_idx + 1 :].strip()
+                if not trailing or trailing.startswith("#"):
+                    parsed[key] = val[1:close_idx]
+                    continue
+        parsed[key] = re.sub(r"\s+#.*$", "", val).strip()
     return parsed
 
 
@@ -189,7 +195,7 @@ def load_config_from_env(
     raw_base_url = merged_env.get("PUBLIC_BASE_URL", "").strip()
     if not raw_base_url:
         raise ValueError("PUBLIC_BASE_URL must be set.")
-    if raw_base_url in PLACEHOLDER_PUBLIC_URLS:
+    if raw_base_url.lower() in PLACEHOLDER_PUBLIC_URLS:
         raise ValueError("PUBLIC_BASE_URL must be updated from the placeholder value.")
     if raw_base_url.endswith("/"):
         raise ValueError("PUBLIC_BASE_URL must not have a trailing slash.")
@@ -206,7 +212,22 @@ def load_config_from_env(
     ):
         raise ValueError("PUBLIC_BASE_URL must be an https:// origin with a valid hostname and no path/trailing slash.")
 
-    public_host = parsed_url.netloc.lower()
+    try:
+        parsed_port = parsed_url.port
+    except ValueError as exc:
+        raise ValueError("PUBLIC_BASE_URL contains an invalid port.") from exc
+    if parsed_port == 0:
+        raise ValueError("PUBLIC_BASE_URL must not use port 0.")
+
+    hostname = parsed_url.hostname.lower()
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    if parsed_port is None or parsed_port == 443:
+        public_host = host_part
+        if parsed_port == 443:
+            netloc_no_port = parsed_url.netloc.rsplit(":", 1)[0]
+            raw_base_url = f"https://{netloc_no_port}"
+    else:
+        public_host = f"{host_part}:{parsed_port}"
     resource_url = f"{raw_base_url}/mcp"
 
     raw_port = merged_env.get("MCP_PORT", "8765").strip() or "8765"

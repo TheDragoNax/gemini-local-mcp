@@ -13,7 +13,18 @@ if (-not (Test-Path -LiteralPath $EnvFile)) {
     throw "Missing .env file at $EnvFile. Copy .env.example or initialize .env first."
 }
 
-# Parse .env line-by-line without Invoke-Expression.
+# Verify required CLI tools up front.
+$UvCmd = Get-Command uv -ErrorAction SilentlyContinue
+if (-not $UvCmd) {
+    throw "uv CLI was not found in PATH. Install uv before running start.ps1."
+}
+$TailscaleCmd = Get-Command tailscale -ErrorAction SilentlyContinue
+if (-not $TailscaleCmd) {
+    throw "tailscale CLI was not found in PATH. Install Tailscale and sign in before running start.ps1."
+}
+
+# Parse .env line-by-line without Invoke-Expression and WITHOUT exporting secrets
+# into the process environment (so child tools like tailscale never inherit OAuth secrets).
 $EnvMap = @{}
 foreach ($rawLine in Get-Content -LiteralPath $EnvFile -Encoding UTF8) {
     $trimmed = $rawLine.Trim()
@@ -27,24 +38,48 @@ foreach ($rawLine in Get-Content -LiteralPath $EnvFile -Encoding UTF8) {
             $val = $val.Substring(1, $val.Length - 2)
         }
         $EnvMap[$key] = $val
-        [Environment]::SetEnvironmentVariable($key, $val, "Process")
+    }
+}
+
+# Respect pre-existing process environment variables over .env entries.
+foreach ($knownKey in @("PUBLIC_BASE_URL", "ALLOWED_PROJECT_ROOT", "MCP_PORT", "FUNNEL_PORT", "OAUTH_CLIENT_ID", "OAUTH_CLIENT_SECRET", "OWNER_APPROVAL_PASSPHRASE")) {
+    $procVal = [Environment]::GetEnvironmentVariable($knownKey, "Process")
+    if ($null -ne $procVal) {
+        $EnvMap[$knownKey] = $procVal
     }
 }
 
 $PublicBaseUrl = $EnvMap["PUBLIC_BASE_URL"]
+if (-not $PublicBaseUrl) {
+    $PublicBaseUrl = ""
+}
+$PublicBaseUrl = $PublicBaseUrl.Trim()
 if (
     [string]::IsNullOrWhiteSpace($PublicBaseUrl) -or
-    $PublicBaseUrl -eq "https://your-machine.your-tailnet.ts.net" -or
-    $PublicBaseUrl -eq "https://mcp-local.yourdomain.com"
+    $PublicBaseUrl -ieq "https://your-machine.your-tailnet.ts.net" -or
+    $PublicBaseUrl -ieq "https://mcp-local.yourdomain.com"
 ) {
     throw "Set PUBLIC_BASE_URL in .env to your real https://<machine>.<tailnet>.ts.net URL before starting."
 }
 if ($PublicBaseUrl.EndsWith("/")) {
     throw "PUBLIC_BASE_URL must not have a trailing slash."
 }
+if ($PublicBaseUrl -match '\s') {
+    throw "PUBLIC_BASE_URL must not contain whitespace."
+}
 $ParsedUri = $null
-if (-not [System.Uri]::TryCreate($PublicBaseUrl, [System.UriKind]::Absolute, [ref]$ParsedUri) -or $ParsedUri.Scheme -ne "https" -or [string]::IsNullOrWhiteSpace($ParsedUri.Host)) {
-    throw "PUBLIC_BASE_URL must be a valid https:// URL with a hostname."
+if (
+    -not [System.Uri]::TryCreate($PublicBaseUrl, [System.UriKind]::Absolute, [ref]$ParsedUri) -or
+    $ParsedUri.Scheme -ne "https" -or
+    [string]::IsNullOrWhiteSpace($ParsedUri.Host) -or
+    -not [string]::IsNullOrEmpty($ParsedUri.UserInfo) -or
+    $ParsedUri.AbsolutePath -ne "/" -or
+    -not [string]::IsNullOrEmpty($ParsedUri.Query) -or
+    -not [string]::IsNullOrEmpty($ParsedUri.Fragment) -or
+    $ParsedUri.Port -lt 1 -or
+    $ParsedUri.Port -gt 65535
+) {
+    throw "PUBLIC_BASE_URL must be a valid https:// origin without userinfo, path, query, fragment, or trailing slash."
 }
 
 $RawRoot = $EnvMap["ALLOWED_PROJECT_ROOT"]
@@ -79,12 +114,20 @@ if (-not (Test-Path -LiteralPath (Join-Path $ResolvedRoot ".git"))) {
 
 $McpPort = 8765
 if ($EnvMap.ContainsKey("MCP_PORT") -and -not [string]::IsNullOrWhiteSpace($EnvMap["MCP_PORT"])) {
-    $McpPort = [int]$EnvMap["MCP_PORT"]
+    $parsedMcpPort = 0
+    if (-not [int]::TryParse($EnvMap["MCP_PORT"].Trim(), [ref]$parsedMcpPort) -or $parsedMcpPort -lt 1 -or $parsedMcpPort -gt 65535) {
+        throw "MCP_PORT must be an integer between 1 and 65535 (got '$($EnvMap["MCP_PORT"])')."
+    }
+    $McpPort = $parsedMcpPort
 }
 
 if ($null -eq $FunnelPort) {
     if ($EnvMap.ContainsKey("FUNNEL_PORT") -and -not [string]::IsNullOrWhiteSpace($EnvMap["FUNNEL_PORT"])) {
-        $FunnelPort = [int]$EnvMap["FUNNEL_PORT"]
+        $parsedFunnelPort = 0
+        if (-not [int]::TryParse($EnvMap["FUNNEL_PORT"].Trim(), [ref]$parsedFunnelPort)) {
+            throw "FUNNEL_PORT must be 443, 8443, or 10000 (got '$($EnvMap["FUNNEL_PORT"])')."
+        }
+        $FunnelPort = $parsedFunnelPort
     } else {
         $FunnelPort = 443
     }
@@ -113,25 +156,35 @@ if (-not (Test-Path -LiteralPath $StderrLog)) {
 
 # Restrict ACLs on .env, mcp-audit.log, and mcp-stderr.log to current user.
 $Principal = (& whoami 2>$null)
-if ($Principal) {
+if ($LASTEXITCODE -eq 0 -and $Principal) {
     $Principal = $Principal.Trim()
 } else {
-    $Principal = $env:USERNAME
+    $Principal = ""
 }
-& icacls $EnvFile /inheritance:r /grant:r "${Principal}:F" | Out-Null
-& icacls $AuditLog /inheritance:r /grant:r "${Principal}:F" | Out-Null
-& icacls $StderrLog /inheritance:r /grant:r "${Principal}:F" | Out-Null
+if (-not $Principal) {
+    if ($env:USERDOMAIN -and $env:USERNAME) {
+        $Principal = "$($env:USERDOMAIN)\$($env:USERNAME)"
+    } else {
+        $Principal = $env:USERNAME
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Principal)) {
+    throw "Could not resolve current Windows principal to lock sensitive file ACLs."
+}
+
+$AclTargets = @($EnvFile, $AuditLog, $StderrLog)
 if (Test-Path -LiteralPath "${StderrLog}.1") {
-    & icacls "${StderrLog}.1" /inheritance:r /grant:r "${Principal}:F" | Out-Null
+    $AclTargets += "${StderrLog}.1"
+}
+foreach ($AclTarget in $AclTargets) {
+    & icacls $AclTarget /inheritance:r /grant:r "${Principal}:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to restrict ACL permissions on '$AclTarget' (icacls exit code $LASTEXITCODE)."
+    }
 }
 
-# Verify Tailscale CLI and Running status.
-$TailscaleCmd = Get-Command tailscale -ErrorAction SilentlyContinue
-if (-not $TailscaleCmd) {
-    throw "tailscale CLI was not found in PATH. Install Tailscale and sign in before running start.ps1."
-}
-
-$StatusJson = & tailscale status --json 2>&1
+# Verify Tailscale Running status.
+$StatusJson = & $TailscaleCmd.Source status --json 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "tailscale status --json failed: $StatusJson"
 }
@@ -148,7 +201,7 @@ if ($TsStatus.Self -and $TsStatus.Self.DNSName) {
     }
 }
 
-& uv run gemini-local-mcp --check-config
+& $UvCmd.Source run gemini-local-mcp --check-config
 if ($LASTEXITCODE -ne 0) {
     throw "gemini-local-mcp --check-config failed. Fix .env or permissions.json before starting."
 }
@@ -179,7 +232,7 @@ $FunnelPidFile = Join-Path ([System.IO.Path]::GetTempPath()) "gemini-local-mcp-f
 
 try {
     Write-Host "Starting gemini-local-mcp on http://127.0.0.1:$McpPort (audit log: $AuditLog, stderr: $StderrLog)..."
-    $ServerProc = Start-Process -FilePath "uv" -ArgumentList @("run", "gemini-local-mcp") -WorkingDirectory $RepoRoot -RedirectStandardError $StderrLog -NoNewWindow -PassThru
+    $ServerProc = Start-Process -FilePath $UvCmd.Source -ArgumentList @("run", "gemini-local-mcp") -WorkingDirectory $RepoRoot -RedirectStandardError $StderrLog -NoNewWindow -PassThru
 
     $Ready = $false
     for ($i = 0; $i -lt 30; $i++) {
@@ -196,8 +249,9 @@ try {
                 }
             }
         } catch {
-            Start-Sleep -Milliseconds 500
+            # Server not listening yet; sleep below.
         }
+        Start-Sleep -Milliseconds 500
     }
 
     if (-not $Ready) {
@@ -238,6 +292,7 @@ if (Test-Path -LiteralPath '$EscapedPidFile') {
     }
 
     if (-not $WatchdogPid) {
+        Write-Warning "Win32_Process.Create watchdog creation failed; falling back to in-console watchdog (closing window with X may skip Funnel cleanup)."
         $FallbackProc = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList @("-NoProfile", "-NonInteractive", "-EncodedCommand", $EncodedWatchdog) -PassThru
         $WatchdogPid = $FallbackProc.Id
     }
@@ -265,10 +320,7 @@ finally {
         Remove-Item -LiteralPath $FunnelPidFile -Force -ErrorAction SilentlyContinue
     }
     if ($FunnelProc -and -not $FunnelProc.HasExited) {
-        $FunnelProc.WaitForExit(2000) | Out-Null
-        if (-not $FunnelProc.HasExited) {
-            & taskkill /PID $FunnelProc.Id /T /F 2>$null | Out-Null
-        }
+        & taskkill /PID $FunnelProc.Id /T /F 2>$null | Out-Null
     }
     if ($FunnelStarted -and $TailscaleExe) {
         & $TailscaleExe funnel --https=$FunnelPort off 2>$null | Out-Null

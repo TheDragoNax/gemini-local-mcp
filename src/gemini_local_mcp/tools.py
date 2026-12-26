@@ -3,13 +3,13 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import unquote
 
 import pathspec
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -31,13 +31,13 @@ from .config import (
 from .git_ops import (
     _build_git_env,
     _extract_diff_section_paths,
+    _run_bounded_subprocess,
     _run_git,
-    _unquote_git_path,
     _validate_git_path,
     _validate_git_ref,
     enumerate_non_ignored_files,
     list_untracked_files,
-    parse_git_branch_header,
+    run_git_status_porcelain_z,
 )
 from .sandbox import (
     SKILL_READ_PREFIXES,
@@ -52,31 +52,150 @@ from .sandbox import (
 
 MAX_TOTAL_SEARCH_COUNT = 5000
 MAX_REGEX_LINE_CHARS = 4096
+MAX_RG_STDOUT_BYTES = 8 * 1024 * 1024
+MAX_INCLUDE_GLOB_EXPANSIONS = 16
+MAX_REPEATING_QUANTIFIERS = 3
+MAX_WILDCARD_REPEATING_QUANTIFIERS = 1
 _QUANTIFIER_BRACE_RE = re.compile(r"^\{(\d+)(?:,(\d*))?\}")
+_ASCII_ALL = frozenset(range(128))
+_ASCII_DIGITS = frozenset(range(ord("0"), ord("9") + 1))
+_ASCII_WORD = frozenset(
+    [*range(ord("0"), ord("9") + 1), *range(ord("A"), ord("Z") + 1), *range(ord("a"), ord("z") + 1), ord("_")]
+)
+_ASCII_SPACE = frozenset(ord(c) for c in " \t\n\r\f\v")
+_BRACE_GLOB_RE = re.compile(r"\{([^{}]+)\}")
 
 
-def _parse_quantifier_at(pattern: str, idx: int) -> tuple[int, bool, bool] | None:
-    """Return (next_idx, is_quantifier, is_repeating) if pattern[idx:] starts with a regex quantifier."""
+class _CharSet:
+    """Compact ASCII + non-ASCII flag set for polynomial ReDoS overlap tracking."""
+
+    __slots__ = ("ascii_codes", "has_non_ascii", "is_wildcard")
+
+    def __init__(self, ascii_codes: frozenset[int], *, has_non_ascii: bool = False, is_wildcard: bool = False) -> None:
+        self.ascii_codes = ascii_codes
+        self.has_non_ascii = has_non_ascii
+        self.is_wildcard = is_wildcard
+
+    def overlaps(self, other: _CharSet) -> bool:
+        return bool(self.ascii_codes & other.ascii_codes) or (self.has_non_ascii and other.has_non_ascii)
+
+    def union(self, other: _CharSet) -> _CharSet:
+        return _CharSet(
+            self.ascii_codes | other.ascii_codes,
+            has_non_ascii=self.has_non_ascii or other.has_non_ascii,
+            is_wildcard=self.is_wildcard or other.is_wildcard,
+        )
+
+
+def _single_char_set(ch: str, *, case_sensitive: bool) -> _CharSet:
+    code = ord(ch)
+    if code < 128:
+        if not case_sensitive and ch.isalpha():
+            return _CharSet(frozenset({ord(ch.lower()), ord(ch.upper())}))
+        return _CharSet(frozenset({code}))
+    return _CharSet(frozenset(), has_non_ascii=True)
+
+
+def _escape_char_set(nxt: str, *, case_sensitive: bool) -> _CharSet:
+    if nxt == "d":
+        return _CharSet(_ASCII_DIGITS)
+    if nxt == "D":
+        return _CharSet(_ASCII_ALL - _ASCII_DIGITS, has_non_ascii=True, is_wildcard=True)
+    if nxt == "w":
+        return _CharSet(_ASCII_WORD)
+    if nxt == "W":
+        return _CharSet(_ASCII_ALL - _ASCII_WORD, has_non_ascii=True, is_wildcard=True)
+    if nxt == "s":
+        return _CharSet(_ASCII_SPACE)
+    if nxt == "S":
+        return _CharSet(_ASCII_ALL - _ASCII_SPACE, has_non_ascii=True, is_wildcard=True)
+    if nxt == "t":
+        return _CharSet(frozenset({ord("\t")}))
+    if nxt == "n":
+        return _CharSet(frozenset({ord("\n")}))
+    if nxt == "r":
+        return _CharSet(frozenset({ord("\r")}))
+    if nxt == "f":
+        return _CharSet(frozenset({ord("\f")}))
+    if nxt == "v":
+        return _CharSet(frozenset({ord("\v")}))
+    return _single_char_set(nxt, case_sensitive=case_sensitive)
+
+
+def _parse_char_class_set(pattern: str, start: int, *, case_sensitive: bool) -> tuple[int, _CharSet]:
+    """Parse pattern[start:] starting at '[' and return (next_idx, _CharSet)."""
+    n = len(pattern)
+    i = start + 1
+    negated = False
+    if i < n and pattern[i] == "^":
+        negated = True
+        i += 1
+    codes: set[int] = set()
+    has_non_ascii = False
+    is_start = True
+    while i < n:
+        ch = pattern[i]
+        if ch == "]" and not is_start:
+            i += 1
+            break
+        is_start = False
+        if ch == "\\" and i + 1 < n:
+            esc = _escape_char_set(pattern[i + 1], case_sensitive=case_sensitive)
+            codes.update(esc.ascii_codes)
+            has_non_ascii = has_non_ascii or esc.has_non_ascii
+            i += 2
+            continue
+        if i + 2 < n and pattern[i + 1] == "-" and pattern[i + 2] != "]":
+            lo = ord(ch)
+            hi = ord(pattern[i + 2])
+            if lo <= hi:
+                for c in range(max(0, lo), min(127, hi) + 1):
+                    codes.add(c)
+                    if not case_sensitive and chr(c).isalpha():
+                        codes.add(ord(chr(c).lower()))
+                        codes.add(ord(chr(c).upper()))
+                if hi >= 128:
+                    has_non_ascii = True
+                i += 3
+                continue
+        cs = _single_char_set(ch, case_sensitive=case_sensitive)
+        codes.update(cs.ascii_codes)
+        has_non_ascii = has_non_ascii or cs.has_non_ascii
+        i += 1
+
+    frozen = frozenset(codes)
+    if negated:
+        return i, _CharSet(_ASCII_ALL - frozen, has_non_ascii=True, is_wildcard=True)
+    return i, _CharSet(frozen, has_non_ascii=has_non_ascii)
+
+
+def _parse_quantifier_at(pattern: str, idx: int) -> tuple[int, bool, bool, int] | None:
+    """Return (next_idx, is_quantifier, is_repeating, min_count) if pattern[idx:] starts with a quantifier."""
     n = len(pattern)
     if idx >= n:
         return None
     ch = pattern[idx]
     is_repeating = False
+    min_count = 0
     if ch == "*":
         next_idx = idx + 1
         is_repeating = True
+        min_count = 0
     elif ch == "+":
         next_idx = idx + 1
         is_repeating = True
+        min_count = 1
     elif ch == "?":
         next_idx = idx + 1
         is_repeating = False
+        min_count = 0
     elif ch == "{":
         match = _QUANTIFIER_BRACE_RE.match(pattern[idx:])
         if not match:
             return None
         min_val = int(match.group(1))
         max_group = match.group(2)
+        min_count = min_val
         if max_group is None:
             is_repeating = min_val > 1
         elif max_group == "":
@@ -90,17 +209,61 @@ def _parse_quantifier_at(pattern: str, idx: int) -> tuple[int, bool, bool] | Non
     # Consume optional lazy ('?') or possessive ('+') modifier right after the quantifier.
     if next_idx < n and pattern[next_idx] in ("?", "+"):
         next_idx += 1
-    return next_idx, True, is_repeating
+    return next_idx, True, is_repeating, min_count
 
 
-def _validate_safe_regex(pattern: str) -> None:
-    """Reject quantified nested/alternation groups and backreferences to prevent catastrophic ReDoS."""
-    stack: list[dict[str, bool]] = []
-    in_char_class = False
-    char_class_start = False
-    last_was_atom = False
+def _new_branch_state() -> dict[str, object]:
+    return {
+        "has_quantifier": False,
+        "has_alternation": False,
+        "active_repeating": None,
+        "total_repeating": 0,
+        "wildcard_repeating": 0,
+        "max_total_repeating": 0,
+        "max_wildcard_repeating": 0,
+    }
+
+
+def _check_branch_limits(branch: dict[str, object]) -> None:
+    if int(branch["total_repeating"]) > MAX_REPEATING_QUANTIFIERS:  # type: ignore[arg-type]
+        raise SandboxError("Rejected potentially catastrophic regex pattern.")
+    if int(branch["wildcard_repeating"]) > MAX_WILDCARD_REPEATING_QUANTIFIERS:  # type: ignore[arg-type]
+        raise SandboxError("Rejected potentially catastrophic regex pattern.")
+
+
+def _validate_safe_regex(pattern: str, *, case_sensitive: bool = False) -> None:
+    """Reject nested/alternation/polynomial-overlapping quantifiers and backreferences to prevent ReDoS."""
+    effective_case_sensitive = case_sensitive and "(?i" not in pattern
+    stack: list[dict[str, object]] = [_new_branch_state()]
     i = 0
     n = len(pattern)
+
+    def _apply_atom(atom_set: _CharSet, next_idx: int) -> int:
+        branch = stack[-1]
+        q_info = _parse_quantifier_at(pattern, next_idx)
+        active = branch["active_repeating"]
+        assert active is None or isinstance(active, _CharSet)
+
+        if q_info is not None:
+            q_end, _is_q, is_repeating, min_count = q_info
+            if is_repeating:
+                branch["has_quantifier"] = True
+                branch["total_repeating"] = int(branch["total_repeating"]) + 1  # type: ignore[arg-type]
+                if atom_set.is_wildcard:
+                    branch["wildcard_repeating"] = int(branch["wildcard_repeating"]) + 1  # type: ignore[arg-type]
+                _check_branch_limits(branch)
+                if active is not None and active.overlaps(atom_set):
+                    raise SandboxError("Rejected potentially catastrophic regex pattern.")
+                # A mandatory non-overlapping quantifier (min_count >= 1) acts as a barrier.
+                branch["active_repeating"] = atom_set if min_count >= 1 else (active.union(atom_set) if active else atom_set)
+            elif min_count >= 1 and active is not None and not active.overlaps(atom_set):
+                branch["active_repeating"] = None
+            return q_end
+
+        # Unquantified mandatory atom: resets active repeating set only if disjoint.
+        if active is not None and not active.overlaps(atom_set):
+            branch["active_repeating"] = None
+        return next_idx
 
     while i < n:
         ch = pattern[i]
@@ -108,87 +271,118 @@ def _validate_safe_regex(pattern: str) -> None:
             if i + 1 >= n:
                 break
             nxt = pattern[i + 1]
-            if not in_char_class and nxt.isdigit() and nxt != "0":
+            if nxt.isdigit() and nxt != "0":
                 raise SandboxError("Backreferences are not allowed in regex search patterns.")
-            i += 2
-            if not in_char_class:
-                last_was_atom = True
-            char_class_start = False
-            continue
-
-        if in_char_class:
-            if ch == "]" and not char_class_start:
-                in_char_class = False
-                last_was_atom = True
-            char_class_start = False
-            i += 1
+            if nxt in ("b", "B", "A", "Z"):
+                i += 2
+                continue
+            atom_set = _escape_char_set(nxt, case_sensitive=effective_case_sensitive)
+            i = _apply_atom(atom_set, i + 2)
             continue
 
         if ch == "[":
-            in_char_class = True
-            char_class_start = True
-            if i + 1 < n and pattern[i + 1] == "^":
-                i += 2
-            else:
-                i += 1
-            last_was_atom = False
+            end_cls, cls_set = _parse_char_class_set(pattern, i, case_sensitive=effective_case_sensitive)
+            i = _apply_atom(cls_set, end_cls)
             continue
 
         if ch == "(":
-            stack.append({"has_quantifier": False, "has_alternation": False})
             if pattern.startswith("(?P=", i):
                 raise SandboxError("Backreferences are not allowed in regex search patterns.")
-            i += 2 if (i + 1 < n and pattern[i + 1] == "?") else 1
-            last_was_atom = False
+            if pattern.startswith("(?#", i):
+                end_comment = pattern.find(")", i + 3)
+                i = n if end_comment == -1 else end_comment + 1
+                continue
+            stack.append(_new_branch_state())
+            if i + 1 < n and pattern[i + 1] == "?":
+                if pattern.startswith(("(?<=", "(?<!"), i):
+                    i += 4
+                elif pattern.startswith("(?P<", i):
+                    gt_idx = pattern.find(">", i + 4)
+                    i = n if gt_idx == -1 else gt_idx + 1
+                elif pattern.startswith(("(?:", "(?=", "(?!", "(?>"), i):
+                    i += 3
+                else:
+                    # Inline flags like (?i) or (?ms) or (?i:...)
+                    j = i + 2
+                    while j < n and pattern[j] in "aiLmsux-":
+                        j += 1
+                    if j < n and pattern[j] == ":":
+                        i = j + 1
+                    else:
+                        i = j
+            else:
+                i += 1
             continue
 
         if ch == ")":
-            if stack:
+            if len(stack) > 1:
                 closed = stack.pop()
+                parent = stack[-1]
+                closed_total = max(int(closed["total_repeating"]), int(closed["max_total_repeating"]))  # type: ignore[arg-type]
+                closed_wild = max(int(closed["wildcard_repeating"]), int(closed["max_wildcard_repeating"]))  # type: ignore[arg-type]
+                closed_has_q = bool(closed["has_quantifier"])
+                closed_has_alt = bool(closed["has_alternation"])
+                closed_active = closed["active_repeating"]
+                assert closed_active is None or isinstance(closed_active, _CharSet)
+
                 q_info = _parse_quantifier_at(pattern, i + 1)
                 if q_info is not None:
-                    next_idx, _is_q, is_repeating = q_info
-                    if is_repeating and (closed["has_quantifier"] or closed["has_alternation"]):
+                    next_idx, _is_q, is_repeating, _min_count = q_info
+                    if is_repeating and (closed_has_q or closed_has_alt):
                         raise SandboxError("Rejected potentially catastrophic regex pattern.")
-                    if stack:
-                        stack[-1]["has_quantifier"] = (
-                            stack[-1]["has_quantifier"] or closed["has_quantifier"] or is_repeating
-                        )
-                        stack[-1]["has_alternation"] = (
-                            stack[-1]["has_alternation"] or closed["has_alternation"]
-                        )
+                    parent["has_quantifier"] = bool(parent["has_quantifier"]) or closed_has_q or is_repeating
+                    parent["has_alternation"] = bool(parent["has_alternation"]) or closed_has_alt
+                    parent["total_repeating"] = int(parent["total_repeating"]) + closed_total + (1 if is_repeating else 0)  # type: ignore[arg-type]
+                    parent["wildcard_repeating"] = int(parent["wildcard_repeating"]) + closed_wild  # type: ignore[arg-type]
+                    _check_branch_limits(parent)
+                    if is_repeating and closed_active is not None:
+                        parent_active = parent["active_repeating"]
+                        if isinstance(parent_active, _CharSet) and parent_active.overlaps(closed_active):
+                            raise SandboxError("Rejected potentially catastrophic regex pattern.")
+                        parent["active_repeating"] = closed_active
+                    elif not closed_has_alt and closed_active is not None:
+                        parent_active = parent["active_repeating"]
+                        if isinstance(parent_active, _CharSet):
+                            parent["active_repeating"] = parent_active.union(closed_active)
+                        else:
+                            parent["active_repeating"] = closed_active
                     i = next_idx
-                    last_was_atom = False
                     continue
-                if stack:
-                    stack[-1]["has_quantifier"] = stack[-1]["has_quantifier"] or closed["has_quantifier"]
-                    stack[-1]["has_alternation"] = stack[-1]["has_alternation"] or closed["has_alternation"]
+
+                parent["has_quantifier"] = bool(parent["has_quantifier"]) or closed_has_q
+                parent["has_alternation"] = bool(parent["has_alternation"]) or closed_has_alt
+                parent["total_repeating"] = int(parent["total_repeating"]) + closed_total  # type: ignore[arg-type]
+                parent["wildcard_repeating"] = int(parent["wildcard_repeating"]) + closed_wild  # type: ignore[arg-type]
+                _check_branch_limits(parent)
+                if not closed_has_alt and closed_active is not None:
+                    parent["active_repeating"] = closed_active
+                elif closed_has_alt:
+                    parent["active_repeating"] = None
             i += 1
-            last_was_atom = True
             continue
 
         if ch == "|":
-            if stack:
-                stack[-1]["has_alternation"] = True
+            branch = stack[-1]
+            branch["has_alternation"] = True
+            branch["max_total_repeating"] = max(int(branch["max_total_repeating"]), int(branch["total_repeating"]))  # type: ignore[arg-type]
+            branch["max_wildcard_repeating"] = max(int(branch["max_wildcard_repeating"]), int(branch["wildcard_repeating"]))  # type: ignore[arg-type]
+            branch["total_repeating"] = 0
+            branch["wildcard_repeating"] = 0
+            branch["active_repeating"] = None
             i += 1
-            last_was_atom = False
             continue
 
-        if last_was_atom:
-            q_info = _parse_quantifier_at(pattern, i)
-            if q_info is not None:
-                next_idx, _is_q, is_repeating = q_info
-                if stack and is_repeating:
-                    stack[-1]["has_quantifier"] = True
-                i = next_idx
-                last_was_atom = False
-                continue
-
         if ch in ("^", "$"):
-            last_was_atom = False
-        else:
-            last_was_atom = True
-        i += 1
+            i += 1
+            continue
+
+        if ch == ".":
+            atom_set = _CharSet(_ASCII_ALL, has_non_ascii=True, is_wildcard=True)
+            i = _apply_atom(atom_set, i + 1)
+            continue
+
+        atom_set = _single_char_set(ch, case_sensitive=effective_case_sensitive)
+        i = _apply_atom(atom_set, i + 1)
 
 READ_ONLY_BASE = {
     "read_only_hint": True,
@@ -210,6 +404,10 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, object], str]:
     normalized = text.replace("\r\n", "\n")
     if not normalized.startswith("---\n"):
         return {}, normalized
+    if normalized.startswith("---\n---\n"):
+        return {}, normalized[8:]
+    if normalized == "---\n---":
+        return {}, ""
     end_idx = normalized.find("\n---\n", 4)
     if end_idx == -1:
         if normalized.endswith("\n---"):
@@ -221,9 +419,13 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, object], str]:
         body = normalized[end_idx + 5 :]
 
     header_block = normalized[4:end_idx]
+    lines = header_block.splitlines()
     meta: dict[str, object] = {}
     current_key: str | None = None
-    for line in header_block.splitlines():
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if line.lstrip().startswith("- ") and current_key is not None:
@@ -237,11 +439,32 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, object], str]:
             existing.append(item)
             continue
         if ":" in line:
+            key_indent = len(line) - len(line.lstrip())
             key, val = line.split(":", 1)
             key = key.strip()
             val = val.strip()
             current_key = key
-            if val.startswith("[") and val.endswith("]"):
+            if val in (">", ">-", ">+", "|", "|-", "|+"):
+                block_lines: list[str] = []
+                while idx < len(lines):
+                    nxt = lines[idx]
+                    if not nxt.strip():
+                        block_lines.append("")
+                        idx += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip())
+                    if nxt_indent <= key_indent:
+                        break
+                    block_lines.append(nxt.strip() if val.startswith(">") else nxt[key_indent + 2 :].rstrip())
+                    idx += 1
+                while block_lines and block_lines[-1] == "":
+                    block_lines.pop()
+                if val.startswith(">"):
+                    joined = " ".join(part for part in block_lines if part)
+                else:
+                    joined = "\n".join(block_lines)
+                meta[key] = joined.rstrip() if val.endswith("-") else joined
+            elif val.startswith("[") and val.endswith("]"):
                 items = [
                     x.strip().strip('"').strip("'")
                     for x in val[1:-1].split(",")
@@ -263,26 +486,143 @@ def _apply_hunk(text: str, old_text: str, new_text: str, *, use_crlf: bool) -> s
     direct_hits = text.count(old_text)
     if direct_hits == 1:
         replacement = new_text.replace("\r\n", "\n")
-        if use_crlf:
+        span_use_crlf = ("\r\n" in old_text) if ("\n" in old_text) else use_crlf
+        if span_use_crlf:
             replacement = replacement.replace("\n", "\r\n")
         return text.replace(old_text, replacement, 1)
     if direct_hits > 1:
         raise SandboxError(f"old_text matched {direct_hits} times; provide more context for a unique match.")
 
-    norm_orig = text.replace("\r\n", "\n")
     norm_old = old_text.replace("\r\n", "\n")
     norm_new = new_text.replace("\r\n", "\n")
-    norm_hits = norm_orig.count(norm_old)
-    if norm_hits == 0:
+    pattern_str = r"\r?\n".join(re.escape(seg) for seg in norm_old.split("\n"))
+    matches = list(re.finditer(pattern_str, text))
+    if not matches:
         raise SandboxError("old_text was not found in target file.")
-    if norm_hits > 1:
-        raise SandboxError(f"old_text matched {norm_hits} times; provide more context for a unique match.")
-    norm_updated = norm_orig.replace(norm_old, norm_new, 1)
-    return norm_updated.replace("\n", "\r\n") if use_crlf else norm_updated
+    if len(matches) > 1:
+        raise SandboxError(f"old_text matched {len(matches)} times; provide more context for a unique match.")
+    match = matches[0]
+    matched_span = match.group(0)
+    span_use_crlf = ("\r\n" in matched_span) if ("\n" in matched_span) else use_crlf
+    replacement = norm_new.replace("\n", "\r\n") if span_use_crlf else norm_new
+    return text[: match.start()] + replacement + text[match.end() :]
 
 
 def _duration_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
+
+
+def _expand_include_globs(cleaned_glob: str) -> list[str]:
+    """Expand a single-level `{a,b}` brace glob (capped at 16 expansions) for pathspec parity with rg."""
+    if not cleaned_glob:
+        return []
+    match = _BRACE_GLOB_RE.search(cleaned_glob)
+    if match is None:
+        return [cleaned_glob]
+    inner_items = [item.strip() for item in match.group(1).split(",") if item.strip()]
+    if not inner_items or len(inner_items) > MAX_INCLUDE_GLOB_EXPANSIONS:
+        raise SandboxError("Invalid include_glob pattern.")
+    prefix = cleaned_glob[: match.start()]
+    suffix = cleaned_glob[match.end() :]
+    expanded: list[str] = []
+    for item in inner_items:
+        cand = f"{prefix}{item}{suffix}"
+        if ".." in cand.split("/") or cand.startswith(("/", "!", "-")):
+            raise SandboxError("Invalid include_glob pattern.")
+        expanded.append(cand)
+    return expanded
+
+
+def _parse_rg_json_output(
+    stdout_text: str,
+    *,
+    allowed_files: set[str],
+    context_lines: int,
+    offset: int,
+) -> tuple[list[str], int, int, bool]:
+    """Parse `rg --json` output with case-insensitive Windows matching and bounded pre-context."""
+    allowed_lower_map = {p.lower(): p for p in allowed_files} if os.name == "nt" else None
+    entries: list[str] = []
+    total_matches = 0
+    shown_matches = 0
+    total_capped = False
+    pending_pre_context: list[tuple[int, str]] = []
+    emitted_keys: set[tuple[str, int]] = set()
+    active_file: str | None = None
+    post_context_remaining = 0
+
+    for raw_line in stdout_text.splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            event = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind == "begin":
+            pending_pre_context.clear()
+            post_context_remaining = 0
+            continue
+        if kind not in ("match", "context"):
+            continue
+        data = event.get("data", {})
+        path_text = data.get("path", {}).get("text", "")
+        rel_posix = path_text.replace("\\", "/").removeprefix("./")
+        if rel_posix in allowed_files:
+            canonical = rel_posix
+        elif allowed_lower_map is not None:
+            mapped = allowed_lower_map.get(rel_posix.lower())
+            if mapped is None:
+                continue
+            canonical = mapped
+        else:
+            continue
+
+        if canonical != active_file:
+            active_file = canonical
+            pending_pre_context.clear()
+            post_context_remaining = 0
+
+        line_no = int(data.get("line_number", 0))
+        line_text = data.get("lines", {}).get("text", "").rstrip("\r\n")
+        key = (canonical, line_no)
+
+        if kind == "match":
+            if total_matches >= MAX_TOTAL_SEARCH_COUNT:
+                total_capped = True
+                break
+            match_idx = total_matches
+            total_matches += 1
+            if match_idx < offset or shown_matches >= MAX_SEARCH_MATCHES:
+                pending_pre_context.clear()
+                post_context_remaining = 0
+                continue
+
+            for ctx_no, ctx_formatted in pending_pre_context:
+                if not (line_no - context_lines <= ctx_no < line_no):
+                    continue
+                if (canonical, ctx_no) not in emitted_keys:
+                    emitted_keys.add((canonical, ctx_no))
+                    entries.append(ctx_formatted)
+            pending_pre_context.clear()
+            if key not in emitted_keys:
+                emitted_keys.add(key)
+                entries.append(f"{canonical}:{line_no}: {line_text[:200]}")
+            shown_matches += 1
+            post_context_remaining = context_lines
+        elif context_lines > 0:
+            formatted = f"{canonical}-{line_no}- {line_text[:200]}"
+            if post_context_remaining > 0:
+                if key not in emitted_keys:
+                    emitted_keys.add(key)
+                    entries.append(formatted)
+                post_context_remaining -= 1
+            elif shown_matches < MAX_SEARCH_MATCHES:
+                pending_pre_context.append((line_no, formatted))
+                if len(pending_pre_context) > context_lines:
+                    pending_pre_context = pending_pre_context[-context_lines:]
+
+    return entries, shown_matches, total_matches, total_capped
 
 
 def _search_with_rg(
@@ -323,95 +663,27 @@ def _search_with_rg(
     cmd.extend(["--", pattern, search_root_rel])
 
     try:
-        res = subprocess.run(
+        rc, out_bytes, _err_bytes, _truncated = _run_bounded_subprocess(
             cmd,
             cwd=project_root,
             env=_build_git_env(),
-            shell=False,
             timeout=SEARCH_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
+            max_stdout_bytes=MAX_RG_STDOUT_BYTES,
         )
     except subprocess.TimeoutExpired as exc:
         raise SandboxError(f"Search timed out after {SEARCH_TIMEOUT_SECONDS:.0f}s.") from exc
     except OSError:
         return None
 
-    if res.returncode not in (0, 1):
+    if rc not in (0, 1):
         return None
 
-    entries: list[str] = []
-    total_matches = 0
-    shown_matches = 0
-    total_capped = False
-    pending_pre_context: list[tuple[int, str]] = []
-    emitted_keys: set[tuple[str, int]] = set()
-    active_file: str | None = None
-    post_context_remaining = 0
-
-    for raw_line in res.stdout.splitlines():
-        if not raw_line.strip():
-            continue
-        try:
-            event = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-        kind = event.get("type")
-        if kind == "begin":
-            pending_pre_context.clear()
-            post_context_remaining = 0
-            continue
-        if kind not in ("match", "context"):
-            continue
-        data = event.get("data", {})
-        path_text = data.get("path", {}).get("text", "")
-        rel_posix = path_text.replace("\\", "/").removeprefix("./")
-        if rel_posix not in allowed_files:
-            continue
-        if rel_posix != active_file:
-            active_file = rel_posix
-            pending_pre_context.clear()
-            post_context_remaining = 0
-
-        line_no = int(data.get("line_number", 0))
-        line_text = data.get("lines", {}).get("text", "").rstrip("\r\n")
-        key = (rel_posix, line_no)
-
-        if kind == "match":
-            if total_matches >= MAX_TOTAL_SEARCH_COUNT:
-                total_capped = True
-                break
-            match_idx = total_matches
-            total_matches += 1
-            if match_idx < offset or shown_matches >= MAX_SEARCH_MATCHES:
-                pending_pre_context.clear()
-                post_context_remaining = 0
-                continue
-
-            for ctx_no, ctx_formatted in pending_pre_context:
-                if (rel_posix, ctx_no) not in emitted_keys:
-                    emitted_keys.add((rel_posix, ctx_no))
-                    entries.append(ctx_formatted)
-            pending_pre_context.clear()
-            if key not in emitted_keys:
-                emitted_keys.add(key)
-                entries.append(f"{rel_posix}:{line_no}: {line_text[:200]}")
-            shown_matches += 1
-            post_context_remaining = context_lines
-        elif context_lines > 0:
-            formatted = f"{rel_posix}-{line_no}- {line_text[:200]}"
-            if post_context_remaining > 0:
-                if key not in emitted_keys:
-                    emitted_keys.add(key)
-                    entries.append(formatted)
-                post_context_remaining -= 1
-            elif shown_matches < MAX_SEARCH_MATCHES:
-                pending_pre_context.append((line_no, formatted))
-
-    return entries, shown_matches, total_matches, total_capped
+    return _parse_rg_json_output(
+        out_bytes.decode("utf-8", errors="replace"),
+        allowed_files=allowed_files,
+        context_lines=context_lines,
+        offset=offset,
+    )
 
 
 def _search_python_fallback(
@@ -458,11 +730,13 @@ def _search_python_fallback(
         lines = text.splitlines()
         shown_indices: list[int] = []
         for idx, line in enumerate(lines):
-            if idx % 256 == 0 and time.monotonic() > deadline:
-                raise SandboxError(f"Search timed out after {SEARCH_TIMEOUT_SECONDS:.0f}s.")
             if compiled is not None:
+                if time.monotonic() > deadline:
+                    raise SandboxError(f"Search timed out after {SEARCH_TIMEOUT_SECONDS:.0f}s.")
                 haystack = line[:MAX_REGEX_LINE_CHARS] if len(line) > MAX_REGEX_LINE_CHARS else line
                 hit = bool(compiled.search(haystack))
+            elif idx % 256 == 0 and time.monotonic() > deadline:
+                raise SandboxError(f"Search timed out after {SEARCH_TIMEOUT_SECONDS:.0f}s.")
             elif case_sensitive:
                 hit = needle in line
             else:
@@ -547,54 +821,53 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
         if runtime.config.transport_mode == "stdio":
             return
         token = get_access_token()
-        if token is not None and SUPPORTED_SCOPE not in token.scopes:
+        if token is None or SUPPORTED_SCOPE not in token.scopes:
             runtime.audit.log(
                 "SCOPE_DENIED",
                 tool=tool_name,
-                scopes=list(token.scopes),
+                scopes=list(token.scopes) if token is not None else [],
+                reason="missing_token" if token is None else "insufficient_scope",
                 duration_ms=_duration_ms(started),
             )
+            active = token.scopes if token is not None else None
             raise ScopeDeniedError(
-                f"Tool '{tool_name}' requires '{SUPPORTED_SCOPE}' scope (active token has {token.scopes})."
+                f"Tool '{tool_name}' requires '{SUPPORTED_SCOPE}' scope (active token has {active})."
             )
 
+    def _verify_locked_target(
+        raw_path: str,
+        *,
+        allow_missing_leaf: bool,
+        policy: PermissionsPolicy,
+    ) -> Path:
+        verified = _resolve_safe_path(
+            project_root, raw_path, allow_missing_leaf=allow_missing_leaf, policy=policy
+        )
+        if verified == project_root:
+            raise SandboxError("Cannot modify or delete the project root directory.")
+        if _is_reparse_or_symlink(verified):
+            raise SandboxError("Symlink or junction targets are not allowed.")
+        ancestor = verified.parent
+        while ancestor != project_root:
+            if _is_reparse_or_symlink(ancestor):
+                raise SandboxError("Symlink or junction ancestor is not allowed.")
+            if ancestor.exists():
+                resolved_ancestor = ancestor.resolve(strict=True)
+                if resolved_ancestor != project_root and not resolved_ancestor.is_relative_to(project_root):
+                    raise SandboxError("Target parent directory escapes project root.")
+            if ancestor.parent == ancestor:
+                break
+            ancestor = ancestor.parent
+        if verified.parent.exists():
+            parent_resolved = verified.parent.resolve(strict=True)
+            if parent_resolved != project_root and not parent_resolved.is_relative_to(project_root):
+                raise SandboxError("Target parent directory escapes project root.")
+        if has_hidden_or_agent_segment(verified.relative_to(project_root)):
+            raise SandboxError("Modifying hidden dotfiles, dot-directories, or .agents/.agent files is not allowed.")
+        return verified
+
     def _build_git_status(policy: PermissionsPolicy) -> tuple[str, str, int]:
-        status_res = _run_git(project_root, ["status", "--porcelain=v1", "-b", "-uall"])
-        if status_res.returncode != 0:
-            raise SandboxError(f"git status failed: {status_res.stderr.strip()}")
-
-        raw_lines = status_res.stdout.splitlines()
-        branch = "(detached/unborn)"
-        status_body = raw_lines
-        if raw_lines and raw_lines[0].startswith("## "):
-            branch = parse_git_branch_header(raw_lines[0])
-            status_body = raw_lines[1:]
-
-        filtered_lines: list[str] = []
-        for raw_line in status_body:
-            if len(raw_line) < 4:
-                continue
-            entry = raw_line[3:]
-            if " -> " in entry:
-                orig, dest = entry.split(" -> ", 1)
-                candidates = [orig, dest]
-            else:
-                candidates = [entry]
-            blocked = False
-            for cand in candidates:
-                unq = _unquote_git_path(cand)
-                is_dir = unq.endswith("/")
-                if policy.is_denied(unq.rstrip("/"), is_dir=is_dir):
-                    blocked = True
-                    break
-            if not blocked:
-                filtered_lines.append(raw_line)
-
-        if not filtered_lines:
-            rendered = f"Branch: {branch}\n(clean working tree)"
-        else:
-            rendered = f"Branch: {branch}\n" + "\n".join(filtered_lines)
-        return rendered, branch, len(filtered_lines)
+        return run_git_status_porcelain_z(project_root, policy)
 
     def _build_project_context(
         policy: PermissionsPolicy,
@@ -623,7 +896,10 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
             candidate = project_root / root_name
             if not candidate.exists() or _is_reparse_or_symlink(candidate):
                 continue
-            resolved = candidate.resolve()
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
             if resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
@@ -644,7 +920,10 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
             ):
                 continue
             for rule_file in sorted(rules_dir.glob("*.md"), key=lambda p: p.name.lower()):
-                resolved = rule_file.resolve()
+                try:
+                    resolved = rule_file.resolve()
+                except OSError:
+                    continue
                 if resolved in seen_paths or not resolved.is_relative_to(project_root):
                     continue
                 seen_paths.add(resolved)
@@ -681,7 +960,10 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
                 skill_file = skill_dir / "SKILL.md"
                 if not skill_file.exists():
                     continue
-                resolved = skill_file.resolve()
+                try:
+                    resolved = skill_file.resolve()
+                except OSError:
+                    continue
                 if resolved in seen_paths or not resolved.is_relative_to(project_root):
                     continue
                 seen_paths.add(resolved)
@@ -711,12 +993,12 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
     @mcp.tool(annotations=ToolAnnotations(title="List Project Tree", **READ_ONLY_BASE))  # type: ignore[attr-defined]
     def list_project_tree(
         subpath: Annotated[str, Field(description="Repository-relative directory path to list (default '.').")] = ".",
-        max_depth: Annotated[int, Field(ge=0, le=10, description="Maximum directory traversal depth (0-10).")] = 3,
+        max_depth: Annotated[int, Field(ge=1, le=10, description="Maximum directory traversal depth (1-10).")] = 3,
     ) -> str:
         """List non-ignored files and directories inside the allowed Git repository."""
         started = time.monotonic()
-        if max_depth < 0 or max_depth > 10:
-            raise SandboxError("max_depth must be between 0 and 10.")
+        if max_depth < 1 or max_depth > 10:
+            raise SandboxError("max_depth must be between 1 and 10.")
         policy = _get_policy("list_project_tree")
         try:
             start_dir = _resolve_safe_path(project_root, subpath, allow_missing_leaf=False, policy=policy)
@@ -747,7 +1029,7 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
             parent_rel = "/".join(parts[:-1])
             file_children.setdefault(parent_rel, set()).add(parts[-1])
 
-        effective_max_depth = 1 if max_depth == 0 else max_depth
+        effective_max_depth = max_depth
         entries: list[str] = []
         truncated = False
 
@@ -833,9 +1115,10 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
 
         numbered = [f"{idx}: {line}" for idx, line in enumerate(selected, start=start_line)]
         rendered_slice = "\n".join(numbered)
-        slice_bytes = len(rendered_slice.encode("utf-8"))
-        if slice_bytes > MAX_READ_BYTES:
-            raise SandboxError(f"Requested slice exceeds {MAX_READ_BYTES} byte limit ({slice_bytes} bytes).")
+        payload = f"File: {rel_posix} (total lines: {len(lines)}, sha256: {file_sha256})\n{rendered_slice}"
+        payload_bytes = len(payload.encode("utf-8"))
+        if payload_bytes > MAX_READ_BYTES:
+            raise SandboxError(f"Requested slice exceeds {MAX_READ_BYTES} byte limit ({payload_bytes} bytes).")
 
         runtime.audit.log(
             "TOOL_READ",
@@ -844,7 +1127,7 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
             lines=len(selected),
             duration_ms=_duration_ms(started),
         )
-        return f"File: {rel_posix} (total lines: {len(lines)}, sha256: {file_sha256})\n{rendered_slice}"
+        return payload
 
     @mcp.tool(annotations=ToolAnnotations(title="Search Codebase", **READ_ONLY_BASE))  # type: ignore[attr-defined]
     def search_codebase(
@@ -883,14 +1166,15 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
 
         compiled: re.Pattern[str] | None = None
         if is_regex:
-            _validate_safe_regex(pattern)
+            _validate_safe_regex(pattern, case_sensitive=case_sensitive)
             flags = 0 if case_sensitive else re.IGNORECASE
             try:
                 compiled = re.compile(pattern, flags)
             except re.error as exc:
                 raise SandboxError(f"Invalid regular expression: {exc}") from exc
 
-        include_spec = pathspec.GitIgnoreSpec.from_lines([cleaned_glob]) if cleaned_glob else None
+        expanded_globs = _expand_include_globs(cleaned_glob)
+        include_spec = pathspec.GitIgnoreSpec.from_lines(expanded_globs) if expanded_globs else None
         all_files, used_git_ls = enumerate_non_ignored_files(project_root, policy)
         rel_scope = start_path.relative_to(project_root).as_posix()
         rel_scope = "" if rel_scope == "." else rel_scope
@@ -1005,6 +1289,9 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
             raise SandboxError("expected_sha256 must be a 64-character hex SHA-256 digest.")
 
         with runtime.file_locks.acquire(target):
+            target = _verify_locked_target(path, allow_missing_leaf=True, policy=policy)
+            rel_path = target.relative_to(project_root)
+            rel_posix = rel_path.as_posix()
             exists = target.exists()
             raw: bytes | None = None
             if exists:
@@ -1071,15 +1358,8 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
                 )
                 return f"DRY RUN (no changes written):\n{diff_text}"
 
-            target = _resolve_safe_path(project_root, path, allow_missing_leaf=True, policy=policy)
+            target = _verify_locked_target(path, allow_missing_leaf=True, policy=policy)
             if exists and raw is not None and updated_bytes == raw:
-                if _is_reparse_or_symlink(target.parent) or (
-                    target.parent.resolve(strict=True) != project_root
-                    and not target.parent.resolve(strict=True).is_relative_to(project_root)
-                ):
-                    raise SandboxError("Target parent directory must not escape project root via symlink or junction.")
-                if target.exists() and _is_reparse_or_symlink(target):
-                    raise SandboxError("Symlink or junction targets are not allowed.")
                 runtime.audit.log(
                     "TOOL_WRITE",
                     tool="propose_or_edit_file",
@@ -1090,13 +1370,7 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
                 return f"APPLIED:\n{diff_text}"
 
             target.parent.mkdir(parents=True, exist_ok=True)
-            if _is_reparse_or_symlink(target.parent) or (
-                target.parent.resolve(strict=True) != project_root
-                and not target.parent.resolve(strict=True).is_relative_to(project_root)
-            ):
-                raise SandboxError("Target parent directory must not escape project root via symlink or junction.")
-            if target.exists() and _is_reparse_or_symlink(target):
-                raise SandboxError("Symlink or junction targets are not allowed.")
+            target = _verify_locked_target(path, allow_missing_leaf=True, policy=policy)
             _atomic_write_bytes(target, updated_bytes, mode=None, preserve_mode=True)
             runtime.audit.log(
                 "TOOL_WRITE",
@@ -1138,6 +1412,8 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
             raise SandboxError("Deleting hidden dotfiles, dot-directories, or .agents/.agent files is not allowed.")
 
         with runtime.file_locks.acquire(target):
+            target = _verify_locked_target(path, allow_missing_leaf=False, policy=policy)
+            rel_posix = target.relative_to(project_root).as_posix()
             if not target.is_file():
                 raise SandboxError("Target path is not a regular file.")
             if dry_run:
@@ -1205,7 +1481,7 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
         safe_sections: list[str] = []
         omitted = 0
         if res.stdout.strip():
-            sections = re.split(r"(?m)(?=^diff --git )", res.stdout)
+            sections = re.split(r"(?m)(?=^diff (?:--git |--cc |--combined ))", res.stdout)
             for section in sections:
                 if not section.strip():
                     continue
@@ -1428,10 +1704,9 @@ def register_tools(mcp: MCPServer, runtime: ServerRuntime) -> None:
     )
     def project_file_resource(path: str) -> str:
         started = time.monotonic()
-        decoded_path = unquote(path)
         policy = _get_policy("resource:repo://file")
         try:
-            target = _resolve_safe_path(project_root, decoded_path, allow_missing_leaf=False, policy=policy)
+            target = _resolve_safe_path(project_root, path, allow_missing_leaf=False, policy=policy)
         except SandboxError as exc:
             runtime.audit.log(
                 "SANDBOX_DENIED",

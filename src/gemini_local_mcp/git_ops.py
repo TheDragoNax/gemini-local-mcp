@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,10 @@ from .config import GIT_TIMEOUT_SECONDS
 from .sandbox import PermissionsPolicy, SandboxError, _is_reparse_or_symlink, _resolve_safe_path
 
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@-]{1,80}$")
+MAX_GIT_DIFF_STDOUT_BYTES = 4 * 1024 * 1024
+MAX_GIT_LS_FILES_STDOUT_BYTES = 16 * 1024 * 1024
+MAX_SUBPROCESS_STDERR_BYTES = 64 * 1024
+_STREAM_CHUNK_BYTES = 65536
 
 GLOBAL_GIT_FLAGS = (
     "--no-optional-locks",
@@ -40,35 +46,115 @@ def _build_git_env() -> dict[str, str]:
     return env
 
 
+def _run_bounded_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int = MAX_SUBPROCESS_STDERR_BYTES,
+) -> tuple[int, bytes, bytes, bool]:
+    """Run subprocess with bounded stdout/stderr buffering, clean termination, and guaranteed pipe close."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_exceeded = threading.Event()
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            remaining = max_stdout_bytes - len(stdout_buf)
+            if remaining > 0:
+                stdout_buf.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                stdout_exceeded.set()
+                break
+
+    def _read_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            chunk = proc.stderr.read(_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            remaining = max_stderr_bytes - len(stderr_buf)
+            if remaining > 0:
+                stderr_buf.extend(chunk[:remaining])
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            if stdout_exceeded.is_set():
+                proc.kill()
+                break
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            time.sleep(min(0.02, remaining_time))
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    return proc.returncode, bytes(stdout_buf), bytes(stderr_buf), stdout_exceeded.is_set()
+
+
 def _run_git(project_root: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess[Any]:  # type: ignore[valid-type]
     git_exe = shutil.which("git")
     if not git_exe:
         raise SandboxError("git executable is not available on PATH.")
     cmd = [git_exe, *GLOBAL_GIT_FLAGS, *args]
     try:
-        if text:
-            return subprocess.run(
-                cmd,
-                cwd=project_root,
-                env=_build_git_env(),
-                shell=False,
-                timeout=GIT_TIMEOUT_SECONDS,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-        return subprocess.run(
+        rc, out_bytes, err_bytes, _truncated = _run_bounded_subprocess(
             cmd,
             cwd=project_root,
             env=_build_git_env(),
-            shell=False,
             timeout=GIT_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=False,
-            check=False,
+            max_stdout_bytes=MAX_GIT_DIFF_STDOUT_BYTES,
         )
+        if text:
+            return subprocess.CompletedProcess(
+                cmd,
+                rc,
+                stdout=out_bytes.decode("utf-8", errors="replace"),
+                stderr=err_bytes.decode("utf-8", errors="replace"),
+            )
+        return subprocess.CompletedProcess(cmd, rc, stdout=out_bytes, stderr=err_bytes)
     except subprocess.TimeoutExpired as exc:
         raise SandboxError(f"git command timed out after {GIT_TIMEOUT_SECONDS}s.") from exc
     except OSError as exc:
@@ -143,7 +229,12 @@ def _unquote_git_path(raw: str) -> str:
 def _extract_diff_section_paths(section: str) -> list[str]:
     paths: list[str] = []
     lines = section.splitlines()
-    if lines and lines[0].startswith("diff --git "):
+    if lines and lines[0].startswith(("diff --cc ", "diff --combined ")):
+        prefix = "diff --cc " if lines[0].startswith("diff --cc ") else "diff --combined "
+        unq = _unquote_git_path(lines[0][len(prefix) :])
+        if unq:
+            paths.append(unq)
+    elif lines and lines[0].startswith("diff --git "):
         rest = lines[0][len("diff --git ") :]
         quoted_match = (
             re.match(r'^("(?:\\.|[^"\\])+")\s+("(?:\\.|[^"\\])+")$', rest)
@@ -167,7 +258,7 @@ def _extract_diff_section_paths(section: str) -> list[str]:
                     paths.append(right.replace("\\", "/"))
 
     for line in lines[1:]:
-        if line.startswith("@@ "):
+        if line.startswith(("@@ ", "@@@ ")):
             break
         if line.startswith("Binary files ") and line.endswith(" differ"):
             bin_rest = line[len("Binary files ") : -len(" differ")]
@@ -310,6 +401,100 @@ def _path_denied_by_policy(rel_posix: str, policy: PermissionsPolicy) -> bool:
     return False
 
 
+def run_git_status_porcelain_z(
+    project_root: Path,
+    policy: PermissionsPolicy,
+) -> tuple[str, str, int]:
+    """Run `git status --porcelain=v1 -z -b -uall` and return (rendered, branch, filtered_count)."""
+    git_exe = shutil.which("git")
+    if not git_exe:
+        raise SandboxError("git executable is not available on PATH.")
+    cmd = [git_exe, *GLOBAL_GIT_FLAGS, "status", "--porcelain=v1", "-z", "-b", "-uall"]
+    try:
+        rc, out_bytes, err_bytes, _truncated = _run_bounded_subprocess(
+            cmd,
+            cwd=project_root,
+            env=_build_git_env(),
+            timeout=GIT_TIMEOUT_SECONDS,
+            max_stdout_bytes=MAX_GIT_LS_FILES_STDOUT_BYTES,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxError(f"git command timed out after {GIT_TIMEOUT_SECONDS}s.") from exc
+    except OSError as exc:
+        raise SandboxError(f"Failed to execute git: {exc}") from exc
+
+    if rc != 0:
+        raise SandboxError(f"git status failed: {err_bytes.decode('utf-8', errors='replace').strip()}")
+
+    records = out_bytes.split(b"\x00")
+    branch = "(detached/unborn)"
+    filtered_lines: list[str] = []
+    idx = 0
+    total = len(records)
+
+    while idx < total:
+        rec = records[idx]
+        idx += 1
+        if not rec:
+            continue
+        if rec.startswith(b"## "):
+            branch = parse_git_branch_header(rec.decode("utf-8", errors="replace"))
+            continue
+        if len(rec) < 4 or rec[2:3] != b" ":
+            continue
+        xy = rec[:2].decode("ascii", errors="replace")
+        is_rename_or_copy = "R" in xy or "C" in xy
+        first_bytes = rec[3:]
+        orig_bytes: bytes | None = None
+        if is_rename_or_copy and idx < total:
+            orig_bytes = records[idx]
+            idx += 1
+
+        try:
+            first_path = first_bytes.decode("utf-8").replace("\\", "/")
+            orig_path = orig_bytes.decode("utf-8").replace("\\", "/") if orig_bytes is not None else None
+        except UnicodeDecodeError:
+            continue
+
+        candidates = [orig_path, first_path] if orig_path is not None else [first_path]
+        blocked = False
+        for cand in candidates:
+            is_dir = cand.endswith("/")
+            stripped = cand.rstrip("/")
+            if _path_denied_by_policy(stripped, policy) or policy.is_denied(stripped, is_dir=is_dir):
+                blocked = True
+                break
+        if blocked:
+            continue
+
+        if orig_path is not None:
+            filtered_lines.append(f"{xy} {orig_path} -> {first_path}")
+        else:
+            filtered_lines.append(f"{xy} {first_path}")
+
+    if not filtered_lines:
+        rendered = f"Branch: {branch}\n(clean working tree)"
+    else:
+        rendered = f"Branch: {branch}\n" + "\n".join(filtered_lines)
+    return rendered, branch, len(filtered_lines)
+
+
+def _decode_utf8_nul_entries(raw_stdout: bytes, *, truncated: bool) -> list[str]:
+    payload = raw_stdout
+    if truncated:
+        last_nul = payload.rfind(b"\x00")
+        payload = payload[:last_nul] if last_nul != -1 else b""
+    entries: list[str] = []
+    for entry in payload.split(b"\x00"):
+        if not entry:
+            continue
+        try:
+            entries.append(entry.decode("utf-8").replace("\\", "/"))
+        except UnicodeDecodeError:
+            continue
+    return entries
+
+
 def enumerate_non_ignored_files(
     project_root: Path,
     policy: PermissionsPolicy,
@@ -323,25 +508,20 @@ def enumerate_non_ignored_files(
     git_exe = shutil.which("git")
     if git_exe:
         try:
-            listed = subprocess.run(
+            rc, out_bytes, _err_bytes, truncated = _run_bounded_subprocess(
                 [git_exe, *GLOBAL_GIT_FLAGS, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                 cwd=project_root,
                 env=_build_git_env(),
-                shell=False,
                 timeout=GIT_TIMEOUT_SECONDS,
-                capture_output=True,
-                text=False,
-                check=False,
+                max_stdout_bytes=MAX_GIT_LS_FILES_STDOUT_BYTES,
             )
         except (OSError, subprocess.TimeoutExpired):
-            listed = None
+            rc = -1
+            out_bytes = b""
+            truncated = False
 
-        if listed is not None and listed.returncode == 0:
-            raw_entries = [
-                entry.decode("utf-8", errors="surrogateescape").replace("\\", "/")
-                for entry in listed.stdout.split(b"\x00")
-                if entry
-            ]
+        if rc == 0:
+            raw_entries = _decode_utf8_nul_entries(out_bytes, truncated=truncated)
             safe_files: list[str] = []
             for rel_posix in sorted(set(raw_entries)):
                 if _path_has_denied_or_symlink_segment(project_root, rel_posix, policy):
@@ -367,27 +547,20 @@ def list_untracked_files(
     if rel_path:
         cmd.extend(["--", rel_path])
     try:
-        listed = subprocess.run(
+        rc, out_bytes, _err_bytes, truncated = _run_bounded_subprocess(
             cmd,
             cwd=project_root,
             env=_build_git_env(),
-            shell=False,
             timeout=GIT_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=False,
-            check=False,
+            max_stdout_bytes=MAX_GIT_LS_FILES_STDOUT_BYTES,
         )
     except (OSError, subprocess.TimeoutExpired):
         return [], 0
 
-    if listed.returncode != 0:
+    if rc != 0:
         return [], 0
 
-    raw_entries = [
-        entry.decode("utf-8", errors="surrogateescape").replace("\\", "/")
-        for entry in listed.stdout.split(b"\x00")
-        if entry
-    ]
+    raw_entries = _decode_utf8_nul_entries(out_bytes, truncated=truncated)
     allowed: list[str] = []
     omitted = 0
     for u_rel in sorted(set(raw_entries)):

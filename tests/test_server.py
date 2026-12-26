@@ -12,13 +12,16 @@ import subprocess
 import sys
 import time
 import tomllib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 import pytest
+from mcp.server.auth.middleware.auth_context import auth_context_var
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedResourceError
 from mcp.types import CallToolResult, TextContent
@@ -72,6 +75,23 @@ def _git_run(repo: Path, *args: str) -> None:
         check=False,
     )
     assert res.returncode == 0, f"git {' '.join(args)} failed: {res.stderr}"
+
+
+@contextmanager
+def _unit_test_auth_context():
+    token = auth_context_var.set(
+        AuthenticatedUser(
+            AccessToken(
+                token="unit-test-token",
+                client_id=TEST_CLIENT_ID,
+                scopes=["mcp:local"],
+            )
+        )
+    )
+    try:
+        yield
+    finally:
+        auth_context_var.reset(token)
 
 
 async def _call_text(mcp: MCPServer, name: str, arguments: dict[str, Any]) -> str:
@@ -589,87 +609,88 @@ async def test_standard_mode_gitignore_crlf_search_and_tool_surface(
     assert "run_command" not in tool_names
 
     # Standard Mode: scratch/ is in .gitignore -> list/search skip it, but read/edit/delete succeed
-    create_res = await _call_text(
-        mcp,
-        "propose_or_edit_file",
-        {"path": "scratch/notes.txt", "old_text": "", "new_text": "Scratch note\n", "dry_run": False},
-    )
-    assert "APPLIED:" in create_res
-    read_scratch = await _call_text(mcp, "read_project_file", {"path": "scratch/notes.txt"})
-    assert "Scratch note" in read_scratch
+    with _unit_test_auth_context():
+        create_res = await _call_text(
+            mcp,
+            "propose_or_edit_file",
+            {"path": "scratch/notes.txt", "old_text": "", "new_text": "Scratch note\n", "dry_run": False},
+        )
+        assert "APPLIED:" in create_res
+        read_scratch = await _call_text(mcp, "read_project_file", {"path": "scratch/notes.txt"})
+        assert "Scratch note" in read_scratch
 
-    tree_text = await _call_text(mcp, "list_project_tree", {"subpath": ".", "max_depth": 3})
-    assert "src/app.py" in tree_text
-    assert "README.md" in tree_text
-    assert "ignored.log" not in tree_text
-    assert "scratch" not in tree_text
-    assert ".env" not in tree_text
-    assert ".git/" not in tree_text.splitlines()
+        tree_text = await _call_text(mcp, "list_project_tree", {"subpath": ".", "max_depth": 3})
+        assert "src/app.py" in tree_text
+        assert "README.md" in tree_text
+        assert "ignored.log" not in tree_text
+        assert "scratch" not in tree_text
+        assert ".env" not in tree_text
+        assert ".git/" not in tree_text.splitlines()
 
-    del_scratch = await _call_text(mcp, "delete_project_file", {"path": "scratch/notes.txt", "dry_run": False})
-    assert "DELETED: scratch/notes.txt" in del_scratch
+        del_scratch = await _call_text(mcp, "delete_project_file", {"path": "scratch/notes.txt", "dry_run": False})
+        assert "DELETED: scratch/notes.txt" in del_scratch
 
-    # CRLF line endings preserved on edit when LLM passes LF strings
-    crlf_file = target_repo / "src" / "win.py"
-    crlf_file.write_bytes(b"line_one = 1\r\nline_two = 2\r\n")
-    await mcp.call_tool(
-        "propose_or_edit_file",
-        {
-            "path": "src/win.py",
-            "old_text": "line_one = 1\nline_two = 2",
-            "new_text": "line_one = 10\nline_two = 20",
-            "dry_run": False,
-        },
-    )
-    assert crlf_file.read_bytes() == b"line_one = 10\r\nline_two = 20\r\n"
-
-    # Write size cap enforced
-    with pytest.raises(ToolError, match="byte limit"):
+        # CRLF line endings preserved on edit when LLM passes LF strings
+        crlf_file = target_repo / "src" / "win.py"
+        crlf_file.write_bytes(b"line_one = 1\r\nline_two = 2\r\n")
         await mcp.call_tool(
             "propose_or_edit_file",
-            {"path": "src/too_big.txt", "old_text": "", "new_text": "x" * (MAX_FILE_BYTES + 1), "dry_run": True},
+            {
+                "path": "src/win.py",
+                "old_text": "line_one = 1\nline_two = 2",
+                "new_text": "line_one = 10\nline_two = 20",
+                "dry_run": False,
+            },
         )
+        assert crlf_file.read_bytes() == b"line_one = 10\r\nline_two = 20\r\n"
 
-    # Oversized single-line slice rejected (> MAX_FILE_BYTES slice cap)
-    big_file = target_repo / "big.txt"
-    big_file.write_bytes(b"a" * (MAX_FILE_BYTES + 1))
-    with pytest.raises(ToolError, match="byte limit"):
-        await mcp.call_tool("read_project_file", {"path": "big.txt"})
-
-    # Oversized >5 MB file rejected cleanly
-    huge_file = target_repo / "huge.txt"
-    huge_file.write_bytes(b"x\n" * ((MAX_SLICEABLE_FILE_BYTES // 2) + 100))
-    with pytest.raises(ToolError, match="byte limit"):
-        await mcp.call_tool("read_project_file", {"path": "huge.txt", "start_line": 1, "max_lines": 5})
-
-    # search_codebase: subpath scoping & case sensitivity (literal + regex)
-    ci_res = await _call_text(
-        mcp,
-        "search_codebase",
-        {"pattern": "HELLO", "subpath": "src/app.py", "is_regex": False, "case_sensitive": False},
-    )
-    assert "src/app.py:2:" in ci_res
-
-    cs_res = await _call_text(
-        mcp,
-        "search_codebase",
-        {"pattern": "HELLO", "subpath": "src", "is_regex": False, "case_sensitive": True},
-    )
-    assert cs_res == "No matches found."
-
-    with pytest.raises(ToolError, match="Invalid regular expression"):
-        await mcp.call_tool("search_codebase", {"pattern": "[unclosed", "is_regex": True})
-
-    with pytest.raises(ToolError, match="Path traversal"):
-        await mcp.call_tool("search_codebase", {"pattern": "def", "subpath": "../outside"})
-
-    # Dotfile & .agents/ writes/deletes blocked
-    for protected in (".hidden_file", ".agents/rules/r.md", ".agent/skills/s/SKILL.md"):
-        with pytest.raises(ToolError, match="not allowed"):
+        # Write size cap enforced
+        with pytest.raises(ToolError, match="byte limit"):
             await mcp.call_tool(
                 "propose_or_edit_file",
-                {"path": protected, "old_text": "", "new_text": "x", "dry_run": False},
+                {"path": "src/too_big.txt", "old_text": "", "new_text": "x" * (MAX_FILE_BYTES + 1), "dry_run": True},
             )
+
+        # Oversized single-line slice rejected (> MAX_FILE_BYTES slice cap)
+        big_file = target_repo / "big.txt"
+        big_file.write_bytes(b"a" * (MAX_FILE_BYTES + 1))
+        with pytest.raises(ToolError, match="byte limit"):
+            await mcp.call_tool("read_project_file", {"path": "big.txt"})
+
+        # Oversized >5 MB file rejected cleanly
+        huge_file = target_repo / "huge.txt"
+        huge_file.write_bytes(b"x\n" * ((MAX_SLICEABLE_FILE_BYTES // 2) + 100))
+        with pytest.raises(ToolError, match="byte limit"):
+            await mcp.call_tool("read_project_file", {"path": "huge.txt", "start_line": 1, "max_lines": 5})
+
+        # search_codebase: subpath scoping & case sensitivity (literal + regex)
+        ci_res = await _call_text(
+            mcp,
+            "search_codebase",
+            {"pattern": "HELLO", "subpath": "src/app.py", "is_regex": False, "case_sensitive": False},
+        )
+        assert "src/app.py:2:" in ci_res
+
+        cs_res = await _call_text(
+            mcp,
+            "search_codebase",
+            {"pattern": "HELLO", "subpath": "src", "is_regex": False, "case_sensitive": True},
+        )
+        assert cs_res == "No matches found."
+
+        with pytest.raises(ToolError, match="Invalid regular expression"):
+            await mcp.call_tool("search_codebase", {"pattern": "[unclosed", "is_regex": True})
+
+        with pytest.raises(ToolError, match="Path traversal"):
+            await mcp.call_tool("search_codebase", {"pattern": "def", "subpath": "../outside"})
+
+        # Dotfile & .agents/ writes/deletes blocked
+        for protected in (".hidden_file", ".agents/rules/r.md", ".agent/skills/s/SKILL.md"):
+            with pytest.raises(ToolError, match="not allowed"):
+                await mcp.call_tool(
+                    "propose_or_edit_file",
+                    {"path": protected, "old_text": "", "new_text": "x", "dry_run": False},
+                )
 
 
 @pytest.mark.anyio
@@ -741,16 +762,17 @@ async def test_permissions_deny_blocks_all_tools_and_no_baseline_bypass(
     search_out = await _call_text(mcp, "search_codebase", {"pattern": "changed"})
     assert search_out == "No matches found."
 
-    for tool_name, args in (
-        ("read_project_file", {"path": "secrets/api.json"}),
-        ("propose_or_edit_file", {"path": "secrets/api.json", "old_text": "changed", "new_text": "x", "dry_run": True}),
-        ("delete_project_file", {"path": "secrets/api.json", "dry_run": True}),
-        ("git_diff", {"path": "secrets/api.json"}),
-        ("git_log", {"path": "secrets/api.json"}),
-        ("read_project_skill", {"skill_path": ".agents/skills/secret-skill/SKILL.md"}),
-    ):
-        with pytest.raises(ToolError, match="denied"):
-            await mcp.call_tool(tool_name, args)
+    with _unit_test_auth_context():
+        for tool_name, args in (
+            ("read_project_file", {"path": "secrets/api.json"}),
+            ("propose_or_edit_file", {"path": "secrets/api.json", "old_text": "changed", "new_text": "x", "dry_run": True}),
+            ("delete_project_file", {"path": "secrets/api.json", "dry_run": True}),
+            ("git_diff", {"path": "secrets/api.json"}),
+            ("git_log", {"path": "secrets/api.json"}),
+            ("read_project_skill", {"skill_path": ".agents/skills/secret-skill/SKILL.md"}),
+        ):
+            with pytest.raises(ToolError, match="denied"):
+                await mcp.call_tool(tool_name, args)
 
     status_out = await _call_text(mcp, "git_status", {})
     assert "ok.txt" in status_out
@@ -816,14 +838,14 @@ async def test_git_tools_hardening_and_env_isolation(
     monkeypatch.setenv("OAUTH_CLIENT_SECRET", TEST_CLIENT_SECRET)
     monkeypatch.setenv("OWNER_APPROVAL_PASSPHRASE", TEST_PASSPHRASE)
     observed_envs: list[dict[str, str]] = []
-    real_run = subprocess.run
+    real_popen = subprocess.Popen
 
-    def spy_run(cmd, *args, **kwargs):
+    def spy_popen(cmd, *args, **kwargs):
         if kwargs.get("env") is not None:
             observed_envs.append(dict(kwargs["env"]))
-        return real_run(cmd, *args, **kwargs)
+        return real_popen(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", spy_run)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
     await mcp.call_tool("git_status", {})
     assert observed_envs, "expected git subprocess call"
     for env_dict in observed_envs:
@@ -1305,60 +1327,61 @@ async def test_sliced_large_read_multi_hunk_edit_sha256_and_nested_dotdirs(
     assert "59: row_00059_padding_text" in slice_res
 
     # Atomic rollback if second hunk in multi-hunk edits fails
-    with pytest.raises(ToolError, match="not found"):
-        await mcp.call_tool(
+    with _unit_test_auth_context():
+        with pytest.raises(ToolError, match="not found"):
+            await mcp.call_tool(
+                "propose_or_edit_file",
+                {
+                    "path": "src/multi.py",
+                    "edits": [
+                        EditHunk(old_text="FIRST = 1", new_text="FIRST = 10").model_dump(),
+                        EditHunk(old_text="DOES_NOT_EXIST", new_text="X").model_dump(),
+                    ],
+                    "dry_run": False,
+                },
+            )
+        assert app_file.read_bytes().decode("utf-8") == app_content
+
+        # Wrong expected_sha256 rejected
+        with pytest.raises(ToolError, match="expected_sha256 mismatch"):
+            await mcp.call_tool(
+                "propose_or_edit_file",
+                {
+                    "path": "src/multi.py",
+                    "edits": [EditHunk(old_text="FIRST = 1", new_text="FIRST = 10").model_dump()],
+                    "expected_sha256": "0" * 64,
+                    "dry_run": False,
+                },
+            )
+
+        # Multi-hunk edit succeeds with matching expected_sha256
+        applied = await _call_text(
+            mcp,
             "propose_or_edit_file",
             {
                 "path": "src/multi.py",
                 "edits": [
-                    EditHunk(old_text="FIRST = 1", new_text="FIRST = 10").model_dump(),
-                    EditHunk(old_text="DOES_NOT_EXIST", new_text="X").model_dump(),
+                    {"old_text": "FIRST = 1", "new_text": "FIRST = 10"},
+                    {"old_text": "THIRD = 3", "new_text": "THIRD = 30"},
                 ],
+                "expected_sha256": expected_sha,
                 "dry_run": False,
             },
         )
-    assert app_file.read_bytes().decode("utf-8") == app_content
+        assert "APPLIED:" in applied
+        assert app_file.read_bytes().decode("utf-8") == "FIRST = 10\nSECOND = 2\nTHIRD = 30\n"
 
-    # Wrong expected_sha256 rejected
-    with pytest.raises(ToolError, match="expected_sha256 mismatch"):
-        await mcp.call_tool(
-            "propose_or_edit_file",
-            {
-                "path": "src/multi.py",
-                "edits": [EditHunk(old_text="FIRST = 1", new_text="FIRST = 10").model_dump()],
-                "expected_sha256": "0" * 64,
-                "dry_run": False,
-            },
-        )
-
-    # Multi-hunk edit succeeds with matching expected_sha256
-    applied = await _call_text(
-        mcp,
-        "propose_or_edit_file",
-        {
-            "path": "src/multi.py",
-            "edits": [
-                {"old_text": "FIRST = 1", "new_text": "FIRST = 10"},
-                {"old_text": "THIRD = 3", "new_text": "THIRD = 30"},
-            ],
-            "expected_sha256": expected_sha,
-            "dry_run": False,
-        },
-    )
-    assert "APPLIED:" in applied
-    assert app_file.read_bytes().decode("utf-8") == "FIRST = 10\nSECOND = 2\nTHIRD = 30\n"
-
-    # Nested hidden dot-directory segments blocked for both write and delete
-    (target_repo / ".vscode").mkdir()
-    (target_repo / ".vscode" / "tasks.json").write_text("{}\n", encoding="utf-8")
-    for nested_dot_path in (".vscode/tasks.json", ".github/workflows/ci.yml"):
+        # Nested hidden dot-directory segments blocked for both write and delete
+        (target_repo / ".vscode").mkdir()
+        (target_repo / ".vscode" / "tasks.json").write_text("{}\n", encoding="utf-8")
+        for nested_dot_path in (".vscode/tasks.json", ".github/workflows/ci.yml"):
+            with pytest.raises(ToolError, match="not allowed"):
+                await mcp.call_tool(
+                    "propose_or_edit_file",
+                    {"path": nested_dot_path, "old_text": "", "new_text": "x", "dry_run": False},
+                )
         with pytest.raises(ToolError, match="not allowed"):
-            await mcp.call_tool(
-                "propose_or_edit_file",
-                {"path": nested_dot_path, "old_text": "", "new_text": "x", "dry_run": False},
-            )
-    with pytest.raises(ToolError, match="not allowed"):
-        await mcp.call_tool("delete_project_file", {"path": ".vscode/tasks.json", "dry_run": False})
+            await mcp.call_tool("delete_project_file", {"path": ".vscode/tasks.json", "dry_run": False})
 
 
 @pytest.mark.anyio
@@ -1974,14 +1997,14 @@ async def test_search_redos_validation_long_line_rg_flags_and_untracked_diff_bud
     # Verify rg never receives --pcre2 when called
     if shutil.which("rg"):
         seen_rg_cmds: list[list[str]] = []
-        real_run = tools_mod.subprocess.run
+        real_bounded = tools_mod._run_bounded_subprocess
 
-        def _spy_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        def _spy_bounded(cmd: list[str], **kwargs: Any) -> tuple[int, bytes, bytes, bool]:
             if cmd and "rg" in Path(cmd[0]).name.lower():
                 seen_rg_cmds.append(list(cmd))
-            return real_run(cmd, **kwargs)
+            return real_bounded(cmd, **kwargs)
 
-        monkeypatch.setattr(tools_mod.subprocess, "run", _spy_run)
+        monkeypatch.setattr(tools_mod, "_run_bounded_subprocess", _spy_bounded)
         rg_alt = await _call_text(
             mcp,
             "search_codebase",
@@ -2188,6 +2211,9 @@ def test_stdio_subprocess_handshake_and_stdout_purity(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
 
 
 @pytest.mark.anyio
@@ -2702,27 +2728,28 @@ async def test_version_sync_and_atomic_write_posix_mode_preservation(
             permissions_path=default_permissions_file,
         )
         mcp, _, _ = create_server(cfg)
-        await mcp.call_tool(
-            "propose_or_edit_file",
-            {
-                "path": "deploy.sh",
-                "old_text": "echo v1",
-                "new_text": "echo v2",
-                "dry_run": False,
-            },
-        )
-        assert stat.S_IMODE(script.stat().st_mode) == 0o755
+        with _unit_test_auth_context():
+            await mcp.call_tool(
+                "propose_or_edit_file",
+                {
+                    "path": "deploy.sh",
+                    "old_text": "echo v1",
+                    "new_text": "echo v2",
+                    "dry_run": False,
+                },
+            )
+            assert stat.S_IMODE(script.stat().st_mode) == 0o755
 
-        await mcp.call_tool(
-            "propose_or_edit_file",
-            {
-                "path": "notes.txt",
-                "old_text": "",
-                "new_text": "hello\n",
-                "dry_run": False,
-            },
-        )
-        assert stat.S_IMODE(fresh.stat().st_mode) != 0o600 or (sandbox_mod._current_umask() & 0o077) == 0o077
+            await mcp.call_tool(
+                "propose_or_edit_file",
+                {
+                    "path": "notes.txt",
+                    "old_text": "",
+                    "new_text": "hello\n",
+                    "dry_run": False,
+                },
+            )
+            assert stat.S_IMODE(fresh.stat().st_mode) != 0o600 or (sandbox_mod._current_umask() & 0o077) == 0o077
 
 
 @pytest.mark.anyio
@@ -2757,18 +2784,18 @@ async def test_search_rg_passes_no_pcre2_no_config_and_equals_glob(
     target_repo: Path,
 ) -> None:
     captured_cmds: list[list[str]] = []
-    real_run = subprocess.run
+    real_bounded = tools_mod._run_bounded_subprocess
 
-    def _fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[Any]:
+    def _fake_bounded(cmd: list[str], **kw: Any) -> tuple[int, bytes, bytes, bool]:
         if cmd and cmd[0] == "rg":
             captured_cmds.append(list(cmd))
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
-        return real_run(cmd, **kw)
+            return 1, b"", b"", False
+        return real_bounded(cmd, **kw)
 
     _git_run(target_repo, "init")
     real_which = shutil.which
     monkeypatch.setattr(tools_mod.shutil, "which", lambda name: "rg" if name == "rg" else real_which(name))
-    monkeypatch.setattr(tools_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(tools_mod, "_run_bounded_subprocess", _fake_bounded)
 
     mcp, _, _ = create_server(server_config)
     await mcp.call_tool("search_codebase", {"pattern": "hello", "include_glob": "*.py"})
@@ -2918,16 +2945,17 @@ async def test_propose_or_edit_file_skips_write_on_noop(
     before_mtime_ns = target.stat().st_mtime_ns
 
     mcp, _, _ = create_server(server_config)
-    result = await _call_text(
-        mcp,
-        "propose_or_edit_file",
-        {
-            "path": "noop.txt",
-            "old_text": "unchanged line",
-            "new_text": "unchanged line",
-            "dry_run": False,
-        },
-    )
+    with _unit_test_auth_context():
+        result = await _call_text(
+            mcp,
+            "propose_or_edit_file",
+            {
+                "path": "noop.txt",
+                "old_text": "unchanged line",
+                "new_text": "unchanged line",
+                "dry_run": False,
+            },
+        )
     assert result.startswith("APPLIED:\n(no changes)")
     assert target.stat().st_mtime_ns == before_mtime_ns
 

@@ -89,7 +89,8 @@ See [gemini-notebook-instructions.md](gemini-notebook-instructions.md) for ready
 - **Preview and apply** targeted file edits and deletions (blocked on dotfiles, `.agents`/`.agent`, symlinks, and read-only tokens).
 - **Inspect Git history** with read-only status, diffs, and commit logs.
 - **Load project context** (`GEMINI.md`, `AGENTS.md`, rules, and skills) with **zero shell or command execution**.
-- **RFC 9207 `iss` & stricter transport guards** (`Host`/`Origin`/`X-Forwarded-Host` validation, `[::1]` loopback support, `405` CORS preflight rejection) and native `pywin32` `win32job` suspend-assign-resume process-tree cleanup on Windows.
+- **RFC 9207 `iss` & stricter transport guards** (`Host`/`Origin`/`X-Forwarded-Host` validation, `[::1]` loopback support, `405` CORS preflight rejection, fail-closed HTTP write-scope checks), cross-process `.tokens_*.lock` synchronization, and native `pywin32` `win32job` suspend-assign-resume process-tree cleanup on Windows.
+- **Separated, user-only logs & safe launchers**: Structured audit logs go exclusively to `mcp-audit.log` (5 MB × 3 rotated `.1..3` backups) with defensive key-name redaction; child stderr goes to `mcp-stderr.log` (`.1` backup). `start.ps1` and `start.sh` never export `.env` secrets into `tailscale`'s environment. Check the installed version anytime with `uv run --no-sync gemini-local-mcp --version`.
 
 Customize blocked file patterns anytime in [permissions.json](permissions.json) (changes apply automatically), or revoke all active tokens immediately with:
 

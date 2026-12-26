@@ -36,8 +36,11 @@ WINDOWS_RESERVED_NAMES = frozenset(
         "PRN",
         "AUX",
         "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        *(f"COM{i}" for i in range(0, 10)),
+        *(f"LPT{i}" for i in range(0, 10)),
     }
 )
 PROTECTED_AGENT_DIRS = frozenset({".agents", ".agent"})
@@ -104,9 +107,10 @@ class PermissionsPolicy:
     def __init__(self, deny_patterns: tuple[str, ...] = ()) -> None:
         self.deny_patterns = deny_patterns
         if deny_patterns:
-            self._spec_exact: pathspec.GitIgnoreSpec | None = pathspec.GitIgnoreSpec.from_lines(deny_patterns)
+            normalized_patterns = [p.replace("\\", "/") for p in deny_patterns]
+            self._spec_exact: pathspec.GitIgnoreSpec | None = pathspec.GitIgnoreSpec.from_lines(normalized_patterns)
             self._spec_lower: pathspec.GitIgnoreSpec | None = pathspec.GitIgnoreSpec.from_lines(
-                [p.lower() for p in deny_patterns]
+                [p.lower() for p in normalized_patterns]
             )
         else:
             self._spec_exact = None
@@ -201,11 +205,18 @@ class PermissionsManager:
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
-    if path.is_symlink():
-        return True
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
     is_junction = getattr(path, "is_junction", None)
-    if callable(is_junction) and is_junction():
-        return True
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return False
     return False
 
 
@@ -214,7 +225,7 @@ def _validate_windows_segment(part: str) -> None:
         raise SandboxError(f"Colon / alternate data stream syntax is not allowed: '{part}'.")
     if part.endswith(".") or part.endswith(" "):
         raise SandboxError(f"Trailing dot or space in path segment is not allowed: '{part}'.")
-    stem = part.split(".", 1)[0].upper()
+    stem = part.split(".", 1)[0].rstrip(" .").upper()
     if stem in WINDOWS_RESERVED_NAMES:
         raise SandboxError(f"Reserved Windows device name is not allowed: '{part}'.")
 
@@ -273,9 +284,8 @@ def _resolve_safe_path(
     current = project_root
     for part in raw_parts:
         current = current / part
-        if current.exists() or current.is_symlink():
-            if _is_reparse_or_symlink(current):
-                raise SandboxError(f"Symlink or junction traversal is not allowed: '{part}'.")
+        if _is_reparse_or_symlink(current):
+            raise SandboxError(f"Symlink or junction traversal is not allowed: '{part}'.")
 
     if not raw_parts:
         return project_root
@@ -287,14 +297,14 @@ def _resolve_safe_path(
         except OSError as exc:
             raise SandboxError(f"Path does not exist: '{relative_path}'.") from exc
     else:
-        if candidate.exists() or candidate.is_symlink():
+        if candidate.exists() or _is_reparse_or_symlink(candidate):
             if _is_reparse_or_symlink(candidate):
                 raise SandboxError("Symlink or junction targets are not allowed.")
             resolved = candidate.resolve(strict=True)
         else:
             ancestor = candidate
             tail: list[str] = []
-            while ancestor != project_root and not ancestor.exists():
+            while ancestor != project_root and not ancestor.exists() and not _is_reparse_or_symlink(ancestor):
                 tail.append(ancestor.name)
                 ancestor = ancestor.parent
             if ancestor != project_root and _is_reparse_or_symlink(ancestor):
@@ -343,6 +353,7 @@ def _atomic_write_bytes(
         existing_mode = stat.S_IMODE(target.stat().st_mode)
 
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".tmp", dir=str(target.parent))
+    fd_owned = False
     try:
         fchmod = getattr(os, "fchmod", None)
         if callable(fchmod):
@@ -353,12 +364,18 @@ def _atomic_write_bytes(
                 desired_mode = mode
             if desired_mode is not None:
                 fchmod(fd, desired_mode)
+        fd_owned = True
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, target)
     except Exception:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise

@@ -152,7 +152,7 @@ def create_server(
     token_store: TokenStore | None = None,
     flow_state: OAuthFlowState | None = None,
     audit_logger: AuditLogger | None = None,
-) -> tuple[MCPServer, TokenStore, OAuthFlowState]:
+) -> tuple[MCPServer, TokenStore | None, OAuthFlowState | None]:
     """Create and configure MCPServer with OAuth 2.1 routes (HTTP mode) and 10 sandboxed tools."""
     mcp, store, state, _ = _create_server_with_runtime(
         config,
@@ -160,7 +160,6 @@ def create_server(
         flow_state=flow_state,
         audit_logger=audit_logger,
     )
-    assert store is not None and state is not None
     return mcp, store, state
 
 
@@ -221,9 +220,15 @@ def create_app(
 def init_env_file(server_root: Path = SERVER_REPO_ROOT) -> dict[str, int]:
     """Initialize or fill missing/short OAuth secrets in .env without ever exposing secret values."""
     env_path = server_root.resolve() / ".env"
-    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
+    existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.is_file() else []
     parsed = parse_dotenv_file(env_path)
 
+    baseline_defaults = {
+        "PUBLIC_BASE_URL": "https://your-machine.your-tailnet.ts.net",
+        "MCP_PORT": "8765",
+        "FUNNEL_PORT": "443",
+        "ALLOWED_PROJECT_ROOT": "/path/to/your-target-git-repo",
+    }
     generators = {
         "OAUTH_CLIENT_ID": lambda: f"gemini-{secrets.token_hex(8)}",
         "OAUTH_CLIENT_SECRET": lambda: secrets.token_urlsafe(32),
@@ -243,13 +248,9 @@ def init_env_file(server_root: Path = SERVER_REPO_ROOT) -> dict[str, int]:
 
     if not existing_lines:
         new_lines = [
-            "PUBLIC_BASE_URL=https://your-machine.your-tailnet.ts.net",
-            "MCP_PORT=8765",
-            "FUNNEL_PORT=443",
-            "ALLOWED_PROJECT_ROOT=/path/to/your-target-git-repo",
-            f"OAUTH_CLIENT_ID={updates.get('OAUTH_CLIENT_ID', parsed.get('OAUTH_CLIENT_ID', ''))}",
-            f"OAUTH_CLIENT_SECRET={updates.get('OAUTH_CLIENT_SECRET', parsed.get('OAUTH_CLIENT_SECRET', ''))}",
-            f"OWNER_APPROVAL_PASSPHRASE={updates.get('OWNER_APPROVAL_PASSPHRASE', parsed.get('OWNER_APPROVAL_PASSPHRASE', ''))}",
+            f"{k}={v}" for k, v in baseline_defaults.items()
+        ] + [
+            f"{k}={updates.get(k, parsed.get(k, ''))}" for k in generators
         ]
     else:
         seen_keys: set[str] = set()
@@ -264,6 +265,10 @@ def init_env_file(server_root: Path = SERVER_REPO_ROOT) -> dict[str, int]:
                 if match:
                     seen_keys.add(match.group(1))
                 new_lines.append(raw_line)
+        for k, default_val in baseline_defaults.items():
+            if k not in seen_keys:
+                new_lines.append(f"{k}={default_val}")
+                seen_keys.add(k)
         for k, v in updates.items():
             if k not in seen_keys:
                 new_lines.append(f"{k}={v}")
@@ -287,7 +292,7 @@ def revoke_all_tokens(server_root: Path = SERVER_REPO_ROOT) -> tuple[int, int]:
     root = server_root.resolve()
     store = TokenStore(root / ".mcp_tokens.json")
     access_count, refresh_count = store.revoke_all()
-    audit = AuditLogger(root / "mcp-audit.log", transport_mode="http")
+    audit = AuditLogger(root / "mcp-audit.log", transport_mode="http", max_bytes=0)
     try:
         audit.log("OAUTH_REVOKE_ALL", access_revoked=access_count, refresh_revoked=refresh_count)
     finally:
@@ -304,32 +309,36 @@ def main(argv: list[str] | None = None) -> None:
         action="version",
         version=f"%(prog)s {PACKAGE_VERSION}",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--stdio",
         action="store_true",
         help="Run stateful MCP over stdio for local desktop IDEs (no OAuth HTTP server).",
+    )
+    mode_group.add_argument(
+        "--init-env",
+        action="store_true",
+        help="Initialize or populate missing OAuth secrets in .env (redacted output).",
+    )
+    mode_group.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate .env, permissions.json, ALLOWED_PROJECT_ROOT, and git availability, then exit.",
+    )
+    mode_group.add_argument(
+        "--revoke-all",
+        action="store_true",
+        help="Revoke all persisted access and refresh tokens in .mcp_tokens.json, then exit.",
     )
     parser.add_argument(
         "--project-root",
         default=None,
         help="Optional Git repository path override when running with --stdio.",
     )
-    parser.add_argument(
-        "--init-env",
-        action="store_true",
-        help="Initialize or populate missing OAuth secrets in .env (redacted output).",
-    )
-    parser.add_argument(
-        "--check-config",
-        action="store_true",
-        help="Validate .env, permissions.json, ALLOWED_PROJECT_ROOT, and git availability, then exit.",
-    )
-    parser.add_argument(
-        "--revoke-all",
-        action="store_true",
-        help="Revoke all persisted access and refresh tokens in .mcp_tokens.json, then exit.",
-    )
     args = parser.parse_args(argv)
+
+    if args.project_root is not None and not args.stdio:
+        parser.error("--project-root requires --stdio.")
 
     if args.init_env:
         lengths = init_env_file()

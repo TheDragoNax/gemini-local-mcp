@@ -38,7 +38,7 @@ gemini-local-mcp = "gemini_local_mcp.server:main"
 gemini-local-mcp-tray = "gemini_local_mcp.tray:main"
 
 [build-system]
-requires = ["uv_build>=0.13.13,<0.14.0"]
+requires = ["uv_build>=0.13.13,<1.0.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
@@ -62,3 +62,9 @@ include = ["src", "tests"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 reportMissingTypeStubs = false
+
+[tool.pytest.ini_options]
+filterwarnings = [
+    "default",
+    "error::ResourceWarning",
+]

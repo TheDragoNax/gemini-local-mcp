@@ -5,7 +5,6 @@ import atexit
 import ctypes
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +36,7 @@ else:
 
 from .audit import _restrict_file_permissions
 from .config import DOTENV_LINE_RE as CONFIG_DOTENV_LINE_RE
-from .config import _validate_allowed_project_root
+from .config import _validate_allowed_project_root, parse_dotenv_file
 from .sandbox import _atomic_write_bytes
 from .server import (
     PACKAGE_VERSION,
@@ -63,7 +62,9 @@ WATCHER_HEALTH_POLL_SECONDS = 20.0
 WATCHER_HEALTH_TIMEOUT_SECONDS = 2.0
 WATCHER_MAX_HEALTH_FAILURES = 3
 
-DOTENV_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+CLIPBOARD_OPEN_RETRIES = 5
+CLIPBOARD_OPEN_RETRY_DELAY_SECONDS = 0.02
+
 PLACEHOLDER_PROJECT_ROOT = "/path/to/your-target-git-repo"
 SECRET_ENV_KEYS = frozenset(
     {"OAUTH_CLIENT_ID", "OAUTH_CLIENT_SECRET", "OWNER_APPROVAL_PASSPHRASE"}
@@ -125,8 +126,10 @@ class SingleInstanceMutex:
     def __init__(self, name: str = MUTEX_NAME) -> None:
         self._name = name
         self._handle: int | None = None
+        self.last_error: int = 0
 
     def acquire(self) -> bool:
+        self.last_error = 0
         if sys.platform != "win32":
             return True
 
@@ -140,8 +143,14 @@ class SingleInstanceMutex:
         handle = kernel32.CreateMutexW(None, False, self._name)
         last_error = ctypes.get_last_error()
         if not handle:
-            return True
+            self.last_error = last_error or -1
+            print(
+                f"Failed to create single-instance mutex {self._name!r} (Win32 error {self.last_error}).",
+                file=sys.stderr,
+            )
+            return False
         if last_error == ERROR_ALREADY_EXISTS:
+            self.last_error = ERROR_ALREADY_EXISTS
             kernel32.CloseHandle(handle)
             return False
         self._handle = int(handle)
@@ -182,142 +191,190 @@ class ProcessJobObject:
     """Native pywin32 Job Object configured with KILL_ON_JOB_CLOSE for deterministic tree cleanup."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._job: Any | None = None
+        self._unassigned_procs: list[Any] = []
         if sys.platform != "win32":
             return
         self._ensure_job()
 
+    @staticmethod
+    def _force_terminate_proc(proc: Any) -> None:
+        try:
+            poll = getattr(proc, "poll", None)
+            if callable(poll) and poll() is not None:
+                return
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    kill()
+                    proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    def _track_unassigned(self, proc: Any) -> None:
+        with self._lock:
+            alive: list[Any] = []
+            for item in self._unassigned_procs:
+                poll = getattr(item, "poll", None)
+                if callable(poll):
+                    try:
+                        if poll() is not None:
+                            continue
+                    except Exception:
+                        continue
+                alive.append(item)
+            if proc not in alive:
+                alive.append(proc)
+            self._unassigned_procs = alive
+
+    def _terminate_unassigned_locked(self) -> None:
+        pending = list(self._unassigned_procs)
+        self._unassigned_procs.clear()
+        for proc in pending:
+            self._force_terminate_proc(proc)
+
     def _ensure_job(self) -> Any | None:
         if sys.platform != "win32" or win32job is None or win32api is None or pywintypes is None:
             return None
-        if self._job is not None:
-            return self._job
-        job = None
-        try:
-            job = win32job.CreateJobObject(None, "")
-            if not job:
+        with self._lock:
+            if self._job is not None:
+                return self._job
+            job = None
+            try:
+                job = win32job.CreateJobObject(None, "")
+                if not job:
+                    return None
+                info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+                info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+                self._job = job
+                return job
+            except pywintypes.error:
+                if job is not None:
+                    try:
+                        win32api.CloseHandle(job)
+                    except pywintypes.error:
+                        pass
                 return None
-            info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
-            info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
-            self._job = job
-            return job
-        except pywintypes.error:
-            if job is not None:
-                try:
-                    win32api.CloseHandle(job)
-                except pywintypes.error:
-                    pass
-            return None
 
     def assign_process(self, proc: Any) -> bool:
         if sys.platform != "win32" or win32job is None or win32api is None or win32con is None or pywintypes is None:
             return False
-        job = self._ensure_job()
-        if job is None:
-            return False
+        with self._lock:
+            job = self._ensure_job()
+            if job is None:
+                return False
 
-        pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and pid > 0:
-            try:
-                proc_handle = win32api.OpenProcess(
-                    win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
-                    False,
-                    pid,
-                )
-            except pywintypes.error:
-                proc_handle = None
-            if proc_handle is not None:
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
                 try:
-                    win32job.AssignProcessToJobObject(job, proc_handle)
-                    return True
+                    proc_handle = win32api.OpenProcess(
+                        win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
+                        False,
+                        pid,
+                    )
                 except pywintypes.error:
-                    return False
-                finally:
+                    proc_handle = None
+                if proc_handle is not None:
                     try:
-                        win32api.CloseHandle(proc_handle)
+                        win32job.AssignProcessToJobObject(job, proc_handle)
+                        return True
                     except pywintypes.error:
-                        pass
+                        return False
+                    finally:
+                        try:
+                            win32api.CloseHandle(proc_handle)
+                        except pywintypes.error:
+                            pass
 
-        raw_handle = getattr(proc, "_handle", None)
-        if raw_handle is None:
-            return False
-        try:
-            win32job.AssignProcessToJobObject(job, int(raw_handle))
-            return True
-        except Exception:
-            # Non-fatal if OS/nested job restricts assignment; stop()/atexit still clean up.
-            return False
+            raw_handle = getattr(proc, "_handle", None)
+            if raw_handle is None:
+                return False
+            try:
+                win32job.AssignProcessToJobObject(job, int(raw_handle))
+                return True
+            except Exception:
+                # Non-fatal if OS/nested job restricts assignment; tracked for explicit teardown.
+                return False
 
     def spawn_process(self, cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
         """Spawn a process assigned to the Job Object before resuming (so children inherit membership)."""
         if sys.platform != "win32" or win32con is None or subprocess.Popen is not _STDLIB_POPEN:
             proc = subprocess.Popen(cmd, **kwargs)
-            self.assign_process(proc)
+            if not self.assign_process(proc):
+                self._track_unassigned(proc)
             return proc
 
         if self._ensure_job() is None:
-            return subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(cmd, **kwargs)
+            self._track_unassigned(proc)
+            return proc
 
         base_flags = int(kwargs.get("creationflags", 0)) | win32con.CREATE_NO_WINDOW
         suspended_kwargs = {**kwargs, "creationflags": base_flags | win32con.CREATE_SUSPENDED}
         proc = subprocess.Popen(cmd, **suspended_kwargs)
         try:
-            self.assign_process(proc)
+            assigned = self.assign_process(proc)
             _resume_windows_pid(int(proc.pid))
+            if not assigned:
+                self._track_unassigned(proc)
             return proc
         except Exception:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
+            self._force_terminate_proc(proc)
             fallback_proc = subprocess.Popen(cmd, **{**kwargs, "creationflags": base_flags})
-            self.assign_process(fallback_proc)
+            if not self.assign_process(fallback_proc):
+                self._track_unassigned(fallback_proc)
             return fallback_proc
 
     def terminate(self, exit_code: int = 1) -> None:
-        if sys.platform != "win32" or self._job is None or win32job is None or pywintypes is None:
+        if sys.platform != "win32":
             return
-        try:
-            win32job.TerminateJobObject(self._job, exit_code)
-        except pywintypes.error:
-            pass
+        with self._lock:
+            if self._job is not None and win32job is not None and pywintypes is not None:
+                try:
+                    win32job.TerminateJobObject(self._job, exit_code)
+                except pywintypes.error:
+                    pass
+            self._terminate_unassigned_locked()
 
     def close(self) -> None:
-        if sys.platform != "win32" or self._job is None or win32api is None or pywintypes is None:
+        if sys.platform != "win32":
             return
-        job = self._job
-        self._job = None
-        if win32job is not None:
-            try:
-                win32job.TerminateJobObject(job, 1)
-            except pywintypes.error:
-                pass
-        try:
-            win32api.CloseHandle(job)
-        except pywintypes.error:
-            pass
+        with self._lock:
+            job = self._job
+            self._job = None
+            if job is not None and win32job is not None and pywintypes is not None:
+                try:
+                    win32job.TerminateJobObject(job, 1)
+                except pywintypes.error:
+                    pass
+            if job is not None and win32api is not None and pywintypes is not None:
+                try:
+                    win32api.CloseHandle(job)
+                except pywintypes.error:
+                    pass
+            self._terminate_unassigned_locked()
 
 
 def parse_env_file(env_path: Path) -> dict[str, str]:
     """Parse a .env file line-by-line without shell evaluation."""
     if not env_path.is_file():
         raise PreflightError(f"Missing .env file at {env_path}.")
+    return parse_dotenv_file(env_path)
 
-    parsed: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        match = DOTENV_LINE_RE.match(raw_line)
-        if not match:
-            continue
-        key, val = match.group(1), match.group(2).strip()
-        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
-            val = val[1:-1]
-        parsed[key] = val
-    return parsed
+
+def _create_private_file_if_missing(path: Path) -> None:
+    if path.exists():
+        return
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    os.close(fd)
 
 
 def lock_sensitive_files(
@@ -326,57 +383,29 @@ def lock_sensitive_files(
     stderr_log_path: Path | None = None,
 ) -> None:
     """Restrict .env, mcp-audit.log, and optional mcp-stderr.log permissions to the current user."""
-    if not audit_log_path.exists():
-        audit_log_path.touch()
-    if stderr_log_path is not None and not stderr_log_path.exists():
-        stderr_log_path.touch()
+    _create_private_file_if_missing(audit_log_path)
+    if stderr_log_path is not None:
+        _create_private_file_if_missing(stderr_log_path)
 
     targets = [env_path, audit_log_path]
     if stderr_log_path is not None:
         targets.append(stderr_log_path)
-
-    if sys.platform == "win32":
-        principal = ""
-        try:
-            who = subprocess.run(
-                ["whoami"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                **_no_window_kwargs(),
-            )
-            if who.returncode == 0 and who.stdout.strip():
-                principal = who.stdout.strip()
-        except Exception:
-            principal = ""
-        if not principal:
-            principal = os.environ.get("USERNAME", "").strip()
-        if principal:
-            for target in targets:
-                if target.exists():
-                    subprocess.run(
-                        ["icacls", str(target), "/inheritance:r", "/grant:r", f"{principal}:F"],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        **_no_window_kwargs(),
-                    )
-    else:
-        for target in targets:
-            if target.exists():
-                os.chmod(target, 0o600)
+    for target in targets:
+        if target.exists():
+            _restrict_file_permissions(target)
 
 
-def validate_preflight_env(env_map: Mapping[str, str], repo_root: Path) -> PreflightConfig:
-    """Validate .env settings and permissions.json without exposing secrets."""
-    resolved_server_root = repo_root.resolve()
-
-    raw_base_url = env_map.get("PUBLIC_BASE_URL", "").strip()
-    if not raw_base_url or raw_base_url in PLACEHOLDER_PUBLIC_URLS:
+def _validate_public_base_url(raw_base_url: str) -> str:
+    """Validate and normalize PUBLIC_BASE_URL as an https:// origin with no path/query/userinfo."""
+    raw = raw_base_url.strip()
+    placeholder_lower = {p.lower() for p in PLACEHOLDER_PUBLIC_URLS}
+    if not raw or raw.lower() in placeholder_lower:
         raise PreflightError("Set PUBLIC_BASE_URL in .env to your real https:// Tailscale URL.")
-    if raw_base_url.endswith("/"):
+    if raw.endswith("/"):
         raise PreflightError("PUBLIC_BASE_URL must not have a trailing slash.")
-    parsed_url = urlsplit(raw_base_url)
+    if any(ch.isspace() for ch in raw):
+        raise PreflightError("PUBLIC_BASE_URL must be a valid https:// origin without path or slash.")
+    parsed_url = urlsplit(raw)
     if (
         parsed_url.scheme != "https"
         or not parsed_url.hostname
@@ -385,9 +414,26 @@ def validate_preflight_env(env_map: Mapping[str, str], repo_root: Path) -> Prefl
         or parsed_url.path != ""
         or parsed_url.query != ""
         or parsed_url.fragment != ""
-        or any(ch.isspace() for ch in raw_base_url)
     ):
         raise PreflightError("PUBLIC_BASE_URL must be a valid https:// origin without path or slash.")
+    try:
+        port = parsed_url.port
+    except ValueError as exc:
+        raise PreflightError("PUBLIC_BASE_URL contains an invalid port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise PreflightError("PUBLIC_BASE_URL port must be between 1 and 65535.")
+    host = parsed_url.hostname
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    if port is None or port == 443:
+        return f"https://{host_fmt}"
+    return f"https://{host_fmt}:{port}"
+
+
+def validate_preflight_env(env_map: Mapping[str, str], repo_root: Path) -> PreflightConfig:
+    """Validate .env settings and permissions.json without exposing secrets."""
+    resolved_server_root = repo_root.resolve()
+
+    raw_base_url = _validate_public_base_url(env_map.get("PUBLIC_BASE_URL", ""))
 
     raw_root = env_map.get("ALLOWED_PROJECT_ROOT", "").strip()
     if not raw_root or raw_root == PLACEHOLDER_PROJECT_ROOT:
@@ -501,15 +547,8 @@ def rotate_stderr_log_if_needed(stderr_log_path: Path, max_bytes: int = 5 * 1024
 def get_mcp_endpoint_url(repo_root: Path) -> str:
     """Return the validated HTTPS /mcp endpoint URL from .env."""
     env_map = parse_env_file(repo_root / ".env")
-    raw_base_url = env_map.get("PUBLIC_BASE_URL", "").strip()
-    if not raw_base_url or raw_base_url in PLACEHOLDER_PUBLIC_URLS:
-        raise PreflightError("Set PUBLIC_BASE_URL in .env to your real https:// Tailscale URL.")
-    if raw_base_url.endswith("/"):
-        raise PreflightError("PUBLIC_BASE_URL must not have a trailing slash.")
-    parsed = urlsplit(raw_base_url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.path != "":
-        raise PreflightError("PUBLIC_BASE_URL must be a valid https:// origin without path or slash.")
-    return f"{raw_base_url}/mcp"
+    normalized = _validate_public_base_url(env_map.get("PUBLIC_BASE_URL", ""))
+    return f"{normalized}/mcp"
 
 
 def update_env_project_root(env_path: Path, new_project_root: Path, repo_root: Path) -> Path:
@@ -522,7 +561,7 @@ def update_env_project_root(env_path: Path, new_project_root: Path, repo_root: P
         raise PreflightError(str(exc)) from exc
 
     formatted_root = resolved_target.as_posix()
-    existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+    existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines()
     replaced = False
     updated_lines: list[str] = []
     for raw_line in existing_lines:
@@ -579,8 +618,17 @@ def copy_text_to_clipboard(text: str) -> None:
             finally:
                 kernel32.GlobalUnlock(hmem)
 
-            if not user32.OpenClipboard(None):
-                raise OSError("OpenClipboard failed")
+            opened = False
+            last_open_err = 0
+            for attempt in range(CLIPBOARD_OPEN_RETRIES):
+                if user32.OpenClipboard(None):
+                    opened = True
+                    break
+                last_open_err = ctypes.get_last_error()
+                if attempt + 1 < CLIPBOARD_OPEN_RETRIES:
+                    time.sleep(CLIPBOARD_OPEN_RETRY_DELAY_SECONDS)
+            if not opened:
+                raise OSError(f"OpenClipboard failed (Win32 error {last_open_err})")
             try:
                 user32.EmptyClipboard()
                 if not user32.SetClipboardData(cf_unicodetext, hmem):
@@ -698,7 +746,7 @@ class BridgeController:
 
         self._server_proc: subprocess.Popen[Any] | None = None
         self._funnel_proc: subprocess.Popen[Any] | None = None
-        self._audit_fh: IO[bytes] | None = None
+        self._stderr_fh: IO[bytes] | None = None
         self._tailscale_exe: str | None = None
         self._funnel_started = False
         self._watcher_thread: threading.Thread | None = None
@@ -779,7 +827,7 @@ class BridgeController:
         *,
         server_proc: subprocess.Popen[Any] | None,
         funnel_proc: subprocess.Popen[Any] | None,
-        audit_fh: IO[bytes] | None,
+        stderr_fh: IO[bytes] | None,
         tailscale_exe: str | None,
         funnel_port: int,
         turn_funnel_off: bool,
@@ -788,9 +836,9 @@ class BridgeController:
         if turn_funnel_off:
             self._turn_funnel_off(tailscale_exe, funnel_port)
         self._terminate_proc(server_proc, timeout=3.0)
-        if audit_fh is not None:
+        if stderr_fh is not None:
             try:
-                audit_fh.close()
+                stderr_fh.close()
             except Exception:
                 pass
 
@@ -824,7 +872,7 @@ class BridgeController:
             env_map: dict[str, str] = {}
             server_proc: subprocess.Popen[Any] | None = None
             funnel_proc: subprocess.Popen[Any] | None = None
-            audit_fh: IO[bytes] | None = None
+            stderr_fh: IO[bytes] | None = None
             tailscale_exe: str | None = None
             funnel_port = DEFAULT_FUNNEL_PORT
             funnel_started = False
@@ -875,7 +923,7 @@ class BridgeController:
                 child_env.update(preflight.env_map)
 
                 rotate_stderr_log_if_needed(stderr_log_path)
-                audit_fh = open(stderr_log_path, "ab")
+                stderr_fh = open(stderr_log_path, "ab")
                 spawn_fn: Callable[..., subprocess.Popen[Any]] | None = getattr(
                     self._job_object, "spawn_process", None
                 )
@@ -887,7 +935,7 @@ class BridgeController:
                         env=child_env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
-                        stderr=audit_fh,
+                        stderr=stderr_fh,
                         **_no_window_kwargs(),
                     )
                     server_proc = srv_proc
@@ -898,7 +946,7 @@ class BridgeController:
                         env=child_env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
-                        stderr=audit_fh,
+                        stderr=stderr_fh,
                         **_no_window_kwargs(),
                     )
                     server_proc = srv_proc
@@ -924,7 +972,7 @@ class BridgeController:
                     self._teardown_resources(
                         server_proc=srv_proc,
                         funnel_proc=None,
-                        audit_fh=audit_fh,
+                        stderr_fh=stderr_fh,
                         tailscale_exe=tailscale_exe,
                         funnel_port=funnel_port,
                         turn_funnel_off=False,
@@ -949,7 +997,7 @@ class BridgeController:
                         cwd=str(self.repo_root),
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
-                        stderr=audit_fh,
+                        stderr=stderr_fh,
                         **_no_window_kwargs(),
                     )
                     funnel_proc = fnl_proc
@@ -959,7 +1007,7 @@ class BridgeController:
                         cwd=str(self.repo_root),
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
-                        stderr=audit_fh,
+                        stderr=stderr_fh,
                         **_no_window_kwargs(),
                     )
                     funnel_proc = fnl_proc
@@ -971,7 +1019,7 @@ class BridgeController:
                         self._teardown_resources(
                             server_proc=srv_proc,
                             funnel_proc=fnl_proc,
-                            audit_fh=audit_fh,
+                            stderr_fh=stderr_fh,
                             tailscale_exe=tailscale_exe,
                             funnel_port=funnel_port,
                             turn_funnel_off=True,
@@ -988,7 +1036,7 @@ class BridgeController:
                 with self._state_lock:
                     self._server_proc = server_proc
                     self._funnel_proc = funnel_proc
-                    self._audit_fh = audit_fh
+                    self._stderr_fh = stderr_fh
                     self._tailscale_exe = tailscale_exe
                     self._funnel_started = True
                     self._state = BridgeState.RUNNING
@@ -1008,7 +1056,7 @@ class BridgeController:
                 self._teardown_resources(
                     server_proc=server_proc,
                     funnel_proc=funnel_proc,
-                    audit_fh=audit_fh,
+                    stderr_fh=stderr_fh,
                     tailscale_exe=tailscale_exe,
                     funnel_port=funnel_port,
                     turn_funnel_off=funnel_started,
@@ -1072,23 +1120,37 @@ class BridgeController:
                     return
                 srv = self._server_proc
                 fnl = self._funnel_proc
-                fh = self._audit_fh
+                fh = self._stderr_fh
                 self._server_proc = None
                 self._funnel_proc = None
-                self._audit_fh = None
+                self._stderr_fh = None
                 self._funnel_started = False
 
             self._teardown_resources(
                 server_proc=srv,
                 funnel_proc=fnl,
-                audit_fh=fh,
+                stderr_fh=fh,
                 tailscale_exe=tailscale_exe,
                 funnel_port=funnel_port,
                 turn_funnel_off=True,
             )
+            with self._state_lock:
+                if self._stop_event.is_set() or self._session_id != session_id:
+                    return
             self._set_state(BridgeState.ERROR, error_message=failure_reason)
             self._notify("Gemini Local MCP — Crashed", failure_reason)
             return
+
+    def update_repo_name_if_idle(self, repo_name: str) -> bool:
+        """Update the displayed target repository name only when the bridge is idle."""
+        with self._op_lock:
+            with self._state_lock:
+                if self._state in (BridgeState.RUNNING, BridgeState.STARTING, BridgeState.STOPPING):
+                    return False
+                self._repo_name = repo_name
+                self._error_message = None
+            self._emit_state()
+            return True
 
     def stop(self) -> None:
         """Cancel any pending startup, turn Funnel off, and stop the server cleanly."""
@@ -1101,7 +1163,7 @@ class BridgeController:
                     self._state = BridgeState.STOPPING
                 srv = self._server_proc
                 fnl = self._funnel_proc
-                fh = self._audit_fh
+                fh = self._stderr_fh
                 tailscale_exe = self._tailscale_exe or shutil.which("tailscale")
                 funnel_port = self._funnel_port
                 turn_off = self._funnel_started or fnl is not None
@@ -1109,7 +1171,7 @@ class BridgeController:
 
                 self._server_proc = None
                 self._funnel_proc = None
-                self._audit_fh = None
+                self._stderr_fh = None
                 self._funnel_started = False
                 self._watcher_thread = None
 
@@ -1119,7 +1181,7 @@ class BridgeController:
             self._teardown_resources(
                 server_proc=srv,
                 funnel_proc=fnl,
-                audit_fh=fh,
+                stderr_fh=fh,
                 tailscale_exe=tailscale_exe,
                 funnel_port=funnel_port,
                 turn_funnel_off=turn_off,
@@ -1218,6 +1280,11 @@ def format_status_header(snapshot: BridgeSnapshot) -> str:
     if snapshot.state == BridgeState.STOPPING:
         return "Status: Stopping..."
     if snapshot.state == BridgeState.ERROR:
+        if snapshot.error_message:
+            compact = " ".join(snapshot.error_message.split())
+            if len(compact) > 72:
+                compact = compact[:69] + "..."
+            return f"Status: Error — {compact}"
         return "Status: Error (see mcp-stderr.log / mcp-audit.log)"
     return "Status: Stopped"
 
@@ -1336,7 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mutex = SingleInstanceMutex()
     if not mutex.acquire():
-        return 0
+        return 0 if mutex.last_error == ERROR_ALREADY_EXISTS else 1
 
     repo_root = SERVER_REPO_ROOT
     icon_holder: dict[str, Any] = {"icon": None}
@@ -1386,33 +1453,42 @@ def main(argv: list[str] | None = None) -> int:
     def on_restart(_icon: Any, _item: Any) -> None:
         _run_bg(controller.restart)
 
+    switch_lock = threading.Lock()
+
     def on_switch_repo(_icon: Any, _item: Any) -> None:
         def _switch_worker() -> None:
-            env_path = repo_root / ".env"
-            initial_dir: Path | None = None
-            try:
-                current_raw = parse_env_file(env_path).get("ALLOWED_PROJECT_ROOT", "").strip()
-                if current_raw:
-                    initial_dir = Path(current_raw).expanduser().parent
-            except Exception:
-                initial_dir = None
-
-            selected = pick_git_repository_dialog(initial_dir)
-            if selected is None:
+            if not switch_lock.acquire(blocking=False):
                 return
             try:
-                resolved = update_env_project_root(env_path, selected, repo_root)
-            except Exception as exc:
-                on_notify("Gemini Local MCP — Switch Failed", str(exc))
-                return
+                env_path = repo_root / ".env"
+                initial_dir: Path | None = None
+                try:
+                    current_raw = parse_env_file(env_path).get("ALLOWED_PROJECT_ROOT", "").strip()
+                    if current_raw:
+                        initial_dir = Path(current_raw).expanduser().parent
+                except Exception:
+                    initial_dir = None
 
-            was_running = controller.snapshot.state == BridgeState.RUNNING
-            if was_running:
-                if controller.restart():
-                    on_notify("Gemini Local MCP", f"Switched target repository to {resolved.name}.")
-            else:
-                controller._set_state(controller.snapshot.state, repo_name=resolved.name, error_message=None)
-                on_notify("Gemini Local MCP", f"Target repository set to {resolved.name}.")
+                selected = pick_git_repository_dialog(initial_dir)
+                if selected is None:
+                    return
+                try:
+                    resolved = update_env_project_root(env_path, selected, repo_root)
+                except Exception as exc:
+                    on_notify("Gemini Local MCP — Switch Failed", str(exc))
+                    return
+
+                was_running = controller.snapshot.state == BridgeState.RUNNING
+                if was_running:
+                    if controller.restart():
+                        on_notify("Gemini Local MCP", f"Switched target repository to {resolved.name}.")
+                elif controller.update_repo_name_if_idle(resolved.name):
+                    on_notify("Gemini Local MCP", f"Target repository set to {resolved.name}.")
+                elif controller.snapshot.state == BridgeState.RUNNING:
+                    if controller.restart():
+                        on_notify("Gemini Local MCP", f"Switched target repository to {resolved.name}.")
+            finally:
+                switch_lock.release()
 
         _run_bg(_switch_worker)
 

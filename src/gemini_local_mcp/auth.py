@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import html
@@ -9,10 +10,12 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -28,8 +31,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .audit import AuditLogger, _restrict_file_permissions, audit_log, request_id_var
 from .config import READ_ONLY_SCOPE, SUPPORTED_SCOPE, SUPPORTED_SCOPES, ServerConfig
 
-PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
-PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
+PKCE_CHALLENGE_RE = re.compile(r"\A[A-Za-z0-9_-]{43,128}\Z")
+PKCE_VERIFIER_RE = re.compile(r"\A[A-Za-z0-9._~-]{43,128}\Z")
 
 ALLOWED_GOOGLE_REDIRECT_HOSTS = frozenset(
     {
@@ -38,7 +41,10 @@ ALLOWED_GOOGLE_REDIRECT_HOSTS = frozenset(
         "oauth-redirect-test.googleusercontent.com",
     }
 )
-ALLOWED_LOCAL_REDIRECT_HOSTS = frozenset({"127.0.0.1", "localhost"})
+ALLOWED_LOCAL_REDIRECT_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+RESERVED_OAUTH_CALLBACK_PARAMS = frozenset(
+    {"code", "state", "error", "error_description", "error_uri", "iss"}
+)
 
 ACCESS_TOKEN_TTL_SECONDS = 3600
 REFRESH_TOKEN_TTL_SECONDS = 30 * 86400
@@ -46,11 +52,15 @@ AUTH_CODE_TTL_SECONDS = 300
 CSRF_NONCE_TTL_SECONDS = 600
 LOCKOUT_WINDOW_SECONDS = 300
 MAX_FAILED_PASSPHRASE_ATTEMPTS = 5
+MAX_AUTHORIZE_POST_ATTEMPTS = 20
+AUTHORIZE_POST_WINDOW_SECONDS = 300
 MAX_TOKEN_FAILURE_ATTEMPTS = 10
+MAX_PUBLIC_CLIENT_FAILURE_ATTEMPTS = 30
 MAX_DCR_REGISTER_ATTEMPTS = 10
 DCR_RATE_WINDOW_SECONDS = 300
 PENDING_DCR_TTL_SECONDS = 900
 MAX_PENDING_DCR_CLIENTS = 32
+MAX_PENDING_DCR_PER_CALLER = 4
 MAX_REGISTERED_CLIENTS = 16
 MAX_CONSUMED_JTIS = 1024
 MAX_AUTH_CODES = 16
@@ -158,14 +168,18 @@ class SlidingWindowLimiter:
     def is_limited(self, key: str) -> bool:
         now = time.monotonic()
         with self._lock:
-            return len(self._prune(key, now)) >= self.max_attempts
+            attempts = self._prune(key, now)
+            if attempts:
+                self._touch_bucket(key, attempts, now)
+            return len(attempts) >= self.max_attempts
 
     def record(self, key: str) -> bool:
         """Record an event and return True if the caller has now reached the limit."""
         now = time.monotonic()
         with self._lock:
             attempts = self._prune(key, now)
-            attempts.append(now)
+            if len(attempts) < self.max_attempts:
+                attempts.append(now)
             self._touch_bucket(key, attempts, now)
             return len(attempts) >= self.max_attempts
 
@@ -193,10 +207,14 @@ class TokenStore:
         from pathlib import Path
 
         self.path = Path(path)
+        self._lock_path = self.path.with_name(f".tokens_{self.path.name}.lock")
         self._lock = threading.RLock()
-        self._file_sig: tuple[int, int] | None = None
+        self._local = threading.local()
+        self._file_sig: tuple[int, int, int] | None = None
+        self._corrupt_on_disk = False
         self._data: dict[str, Any] = self._empty_data()
-        self._reload_if_changed()
+        with self._lock, self._file_lock(create=False):
+            self._reload_if_changed()
 
     @staticmethod
     def _empty_data() -> dict[str, Any]:
@@ -208,27 +226,110 @@ class TokenStore:
             "registered_clients": {},
         }
 
+    @contextmanager
+    def _file_lock(self, *, create: bool) -> Iterator[None]:
+        """Acquire a re-entrant cross-process OS file lock on a sidecar lock file."""
+        depth = int(getattr(self._local, "lock_depth", 0))
+        if depth > 0:
+            self._local.lock_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._local.lock_depth = depth
+            return
+
+        if not create and not self.path.exists():
+            yield
+            return
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        existed = self._lock_path.exists()
+        flags = os.O_CREAT | os.O_RDWR
+        fd = os.open(str(self._lock_path), flags, 0o600)
+        locked = False
+        try:
+            if not existed:
+                _restrict_file_permissions(self._lock_path)
+            if sys.platform == "win32":
+                import msvcrt
+
+                # Ensure lock file has at least 1 byte for byte-range locking.
+                st = os.fstat(fd)
+                if st.st_size == 0:
+                    os.write(fd, b"\x00")
+                os.lseek(fd, 0, os.SEEK_SET)
+                deadline = time.monotonic() + 5.0
+                while True:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+
+            self._local.lock_depth = 1
+            yield
+        finally:
+            self._local.lock_depth = 0
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
     def _reload_if_changed(self) -> None:
-        with self._lock:
+        with self._lock, self._file_lock(create=False):
             try:
                 st = self.path.stat()
             except FileNotFoundError:
-                if self._file_sig is not None:
+                if self._file_sig is not None or self._corrupt_on_disk:
                     self._data = self._empty_data()
                     self._file_sig = None
+                    self._corrupt_on_disk = False
                 return
             except OSError:
                 self._data = self._empty_data()
                 self._file_sig = None
+                self._corrupt_on_disk = False
                 return
 
-            sig = (int(st.st_mtime_ns), int(st.st_size))
+            sig = (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
             if self._file_sig == sig:
                 return
 
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
+                raw_text = self.path.read_text(encoding="utf-8")
+            except OSError:
+                # Transient read failure (e.g. AV lock): fail closed without caching sig so next call retries.
+                self._data = self._empty_data()
+                self._file_sig = None
+                self._corrupt_on_disk = False
+                return
+
+            try:
+                raw = json.loads(raw_text)
+                if (
+                    isinstance(raw, dict)
+                    and isinstance(raw.get("access_tokens", {}), dict)
+                    and isinstance(raw.get("refresh_tokens", {}), dict)
+                    and isinstance(raw.get("registered_clients", {}), dict)
+                ):
                     self._data = {
                         "version": 1,
                         "rev": int(raw.get("rev", 0)),
@@ -236,10 +337,13 @@ class TokenStore:
                         "refresh_tokens": dict(raw.get("refresh_tokens", {})),
                         "registered_clients": dict(raw.get("registered_clients", {})),
                     }
+                    self._corrupt_on_disk = False
                 else:
                     self._data = self._empty_data()
-            except (OSError, UnicodeDecodeError, ValueError, TypeError):
+                    self._corrupt_on_disk = True
+            except (UnicodeDecodeError, ValueError, TypeError):
                 self._data = self._empty_data()
+                self._corrupt_on_disk = True
             self._file_sig = sig
 
     @staticmethod
@@ -256,50 +360,78 @@ class TokenStore:
         )
         return dict(ordered[:limit])
 
-    def _prune_expired(self, now: int) -> None:
-        access = {k: v for k, v in self._data["access_tokens"].items() if int(v.get("expires_at", 0)) > now}
-        refresh = {k: v for k, v in self._data["refresh_tokens"].items() if int(v.get("expires_at", 0)) > now}
-        self._data["access_tokens"] = self._cap_bucket(access, MAX_ACTIVE_ACCESS_TOKENS)
-        self._data["refresh_tokens"] = self._cap_bucket(refresh, MAX_ACTIVE_REFRESH_TOKENS)
-        self._data["registered_clients"] = self._cap_bucket(
-            self._data.get("registered_clients", {}), MAX_REGISTERED_CLIENTS
+    def _prune_expired_in(self, data: dict[str, Any], now: int) -> None:
+        access = {k: v for k, v in data["access_tokens"].items() if int(v.get("expires_at", 0)) > now}
+        refresh = {k: v for k, v in data["refresh_tokens"].items() if int(v.get("expires_at", 0)) > now}
+        data["access_tokens"] = self._cap_bucket(access, MAX_ACTIVE_ACCESS_TOKENS)
+        data["refresh_tokens"] = self._cap_bucket(refresh, MAX_ACTIVE_REFRESH_TOKENS)
+        data["registered_clients"] = self._cap_bucket(
+            data.get("registered_clients", {}), MAX_REGISTERED_CLIENTS
         )
 
-    def _save(self) -> None:
+    def _prune_expired(self, now: int) -> None:
+        self._prune_expired_in(self._data, now)
+
+    def _save_draft(self, draft: dict[str, Any], *, allow_corrupt_overwrite: bool = False) -> None:
+        from pathlib import Path
+
+        if self._corrupt_on_disk and not allow_corrupt_overwrite:
+            raise OSError("Refusing to overwrite corrupt token store file.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         prev_mtime_ns = self._file_sig[0] if self._file_sig is not None else None
-        self._data["rev"] = int(self._data.get("rev", 0)) + 1
+        draft["rev"] = int(draft.get("rev", 0)) + 1
         fd, tmp_name = tempfile.mkstemp(prefix=".tokens_", suffix=".tmp", dir=str(self.path.parent))
+        fd_owned = False
         try:
             fchmod = getattr(os, "fchmod", None)
             if callable(fchmod):
                 fchmod(fd, 0o600)
-            payload = json.dumps(self._data, indent=2, sort_keys=True) + "\n"
+            payload = json.dumps(draft, indent=2, sort_keys=True) + "\n"
+            fd_owned = True
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+            _restrict_file_permissions(Path(tmp_name))
             os.replace(tmp_name, self.path)
         except Exception:
+            if not fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            self._file_sig = None
             raise
+
+        self._data = draft
+        self._corrupt_on_disk = False
         _restrict_file_permissions(self.path)
         try:
             st = self.path.stat()
             if prev_mtime_ns is not None and int(st.st_mtime_ns) <= prev_mtime_ns:
                 os.utime(self.path, ns=(int(st.st_atime_ns), prev_mtime_ns + 1_000))
                 st = self.path.stat()
-            self._file_sig = (int(st.st_mtime_ns), int(st.st_size))
+            self._file_sig = (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
         except OSError:
             self._file_sig = None
+
+    def _save(self) -> None:
+        self._save_draft(copy.deepcopy(self._data))
 
     def persist_approved_client(self, client_record: Mapping[str, Any]) -> None:
         """Persist an owner-approved dynamically registered OAuth client."""
         client_id = str(client_record["client_id"])
-        with self._lock:
+        with self._lock, self._file_lock(create=True):
             self._reload_if_changed()
-            clients = self._data.setdefault("registered_clients", {})
+            if self._corrupt_on_disk:
+                raise OSError("Refusing to overwrite corrupt token store file.")
+            draft = copy.deepcopy(self._data)
+            clients = draft.setdefault("registered_clients", {})
             created_at_val = int(client_record.get("created_at", int(time.time())))
             clients[client_id] = {
                 "client_id": client_id,
@@ -311,14 +443,14 @@ class TokenStore:
                 "created_at": created_at_val,
                 "last_used_at": int(client_record.get("last_used_at", created_at_val)),
             }
-            self._prune_expired(int(time.time()))
-            self._save()
+            self._prune_expired_in(draft, int(time.time()))
+            self._save_draft(draft)
 
     async def persist_approved_client_async(self, client_record: Mapping[str, Any]) -> None:
         await anyio.to_thread.run_sync(self.persist_approved_client, client_record)
 
     def get_registered_client(self, client_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._lock, self._file_lock(create=False):
             self._reload_if_changed()
             rec = self._data.get("registered_clients", {}).get(client_id)
             if not isinstance(rec, dict):
@@ -337,9 +469,12 @@ class TokenStore:
         access_token = secrets.token_urlsafe(32)
         refresh_token: str | None = secrets.token_urlsafe(40) if issue_refresh_token else None
         refresh_hash = _sha256_hex(refresh_token) if refresh_token is not None else None
-        with self._lock:
+        with self._lock, self._file_lock(create=True):
             self._reload_if_changed()
-            self._data["access_tokens"][_sha256_hex(access_token)] = {
+            if self._corrupt_on_disk:
+                raise OSError("Refusing to overwrite corrupt token store file.")
+            draft = copy.deepcopy(self._data)
+            draft["access_tokens"][_sha256_hex(access_token)] = {
                 "client_id": client_id,
                 "scopes": list(scopes),
                 "resource": resource,
@@ -349,7 +484,7 @@ class TokenStore:
                 "expires_at": now + ACCESS_TOKEN_TTL_SECONDS,
             }
             if refresh_token is not None and refresh_hash is not None:
-                self._data["refresh_tokens"][refresh_hash] = {
+                draft["refresh_tokens"][refresh_hash] = {
                     "client_id": client_id,
                     "scopes": list(scopes),
                     "resource": resource,
@@ -357,11 +492,11 @@ class TokenStore:
                     "last_used_at": now,
                     "expires_at": now + REFRESH_TOKEN_TTL_SECONDS,
                 }
-            registered = self._data.get("registered_clients", {}).get(client_id)
+            registered = draft.get("registered_clients", {}).get(client_id)
             if isinstance(registered, dict):
                 registered["last_used_at"] = now
-            self._prune_expired(now)
-            self._save()
+            self._prune_expired_in(draft, now)
+            self._save_draft(draft)
         return access_token, refresh_token, ACCESS_TOKEN_TTL_SECONDS
 
     async def issue_initial_tokens_async(
@@ -391,14 +526,17 @@ class TokenStore:
     ) -> tuple[str, str, int, list[str]] | None:
         now = int(time.time())
         refresh_hash = _sha256_hex(refresh_token)
-        with self._lock:
+        with self._lock, self._file_lock(create=True):
             self._reload_if_changed()
+            if self._corrupt_on_disk:
+                return None
             rec = self._data["refresh_tokens"].get(refresh_hash)
             if not rec:
                 return None
             if int(rec.get("expires_at", 0)) <= now:
-                self._data["refresh_tokens"].pop(refresh_hash, None)
-                self._save()
+                draft = copy.deepcopy(self._data)
+                draft["refresh_tokens"].pop(refresh_hash, None)
+                self._save_draft(draft)
                 return None
             if not secrets.compare_digest(str(rec.get("client_id", "")), client_id):
                 return None
@@ -421,10 +559,12 @@ class TokenStore:
                 minted_scopes = granted_scopes
 
             # Keep non-rotating persistent refresh token and extend its 30-day expiry.
-            rec["last_used_at"] = now
-            rec["expires_at"] = now + REFRESH_TOKEN_TTL_SECONDS
+            draft = copy.deepcopy(self._data)
+            draft_rec = draft["refresh_tokens"][refresh_hash]
+            draft_rec["last_used_at"] = now
+            draft_rec["expires_at"] = now + REFRESH_TOKEN_TTL_SECONDS
             new_access_token = secrets.token_urlsafe(32)
-            self._data["access_tokens"][_sha256_hex(new_access_token)] = {
+            draft["access_tokens"][_sha256_hex(new_access_token)] = {
                 "client_id": client_id,
                 "scopes": minted_scopes,
                 "resource": bound_resource,
@@ -433,11 +573,11 @@ class TokenStore:
                 "last_used_at": now,
                 "expires_at": now + ACCESS_TOKEN_TTL_SECONDS,
             }
-            registered = self._data.get("registered_clients", {}).get(client_id)
+            registered = draft.get("registered_clients", {}).get(client_id)
             if isinstance(registered, dict):
                 registered["last_used_at"] = now
-            self._prune_expired(now)
-            self._save()
+            self._prune_expired_in(draft, now)
+            self._save_draft(draft)
         return new_access_token, refresh_token, ACCESS_TOKEN_TTL_SECONDS, minted_scopes
 
     async def refresh_access_token_async(
@@ -460,7 +600,7 @@ class TokenStore:
     def verify_access_token(self, token: str) -> AccessToken | None:
         now = int(time.time())
         token_hash = _sha256_hex(token)
-        with self._lock:
+        with self._lock, self._file_lock(create=False):
             self._reload_if_changed()
             rec = self._data["access_tokens"].get(token_hash)
             if not rec:
@@ -484,30 +624,33 @@ class TokenStore:
 
     def revoke_token(self, *, token: str, client_id: str) -> bool:
         token_hash = _sha256_hex(token)
-        with self._lock:
+        with self._lock, self._file_lock(create=True):
             self._reload_if_changed()
+            if self._corrupt_on_disk:
+                return False
+            draft = copy.deepcopy(self._data)
             removed = False
-            access_rec = self._data["access_tokens"].get(token_hash)
+            access_rec = draft["access_tokens"].get(token_hash)
             if access_rec and secrets.compare_digest(str(access_rec.get("client_id", "")), client_id):
-                del self._data["access_tokens"][token_hash]
+                del draft["access_tokens"][token_hash]
                 removed = True
 
-            refresh_rec = self._data["refresh_tokens"].get(token_hash)
+            refresh_rec = draft["refresh_tokens"].get(token_hash)
             if refresh_rec and secrets.compare_digest(str(refresh_rec.get("client_id", "")), client_id):
-                del self._data["refresh_tokens"][token_hash]
+                del draft["refresh_tokens"][token_hash]
                 removed = True
                 # Cascade revocation to child access tokens minted from this refresh token.
                 child_keys = [
                     k
-                    for k, rec in self._data["access_tokens"].items()
+                    for k, rec in draft["access_tokens"].items()
                     if secrets.compare_digest(str(rec.get("client_id", "")), client_id)
                     and rec.get("refresh_token_hash") in (token_hash, None)
                 ]
                 for child_key in child_keys:
-                    del self._data["access_tokens"][child_key]
+                    del draft["access_tokens"][child_key]
 
             if removed:
-                self._save()
+                self._save_draft(draft)
             return removed
 
     async def revoke_token_async(self, *, token: str, client_id: str) -> bool:
@@ -518,13 +661,21 @@ class TokenStore:
     def revoke_all(self) -> tuple[int, int]:
         """Clear all stored access and refresh tokens atomically and return counts removed."""
         with self._lock:
-            self._reload_if_changed()
-            access_count = len(self._data.get("access_tokens", {}))
-            refresh_count = len(self._data.get("refresh_tokens", {}))
-            self._data["access_tokens"] = {}
-            self._data["refresh_tokens"] = {}
-            self._save()
-            return access_count, refresh_count
+            if not self.path.exists():
+                self._data = self._empty_data()
+                self._file_sig = None
+                self._corrupt_on_disk = False
+                return 0, 0
+            with self._file_lock(create=True):
+                self._reload_if_changed()
+                access_count = len(self._data.get("access_tokens", {}))
+                refresh_count = len(self._data.get("refresh_tokens", {}))
+                draft = copy.deepcopy(self._data)
+                draft["access_tokens"] = {}
+                draft["refresh_tokens"] = {}
+                self._corrupt_on_disk = False
+                self._save_draft(draft, allow_corrupt_overwrite=True)
+                return access_count, refresh_count
 
 
 @dataclass
@@ -541,6 +692,11 @@ class OAuthFlowState:
             MAX_FAILED_PASSPHRASE_ATTEMPTS, LOCKOUT_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
         )
     )
+    authorize_post_limiter: SlidingWindowLimiter = field(
+        default_factory=lambda: SlidingWindowLimiter(
+            MAX_AUTHORIZE_POST_ATTEMPTS, AUTHORIZE_POST_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
+        )
+    )
     invalid_client_token_limiter: SlidingWindowLimiter = field(
         default_factory=lambda: SlidingWindowLimiter(
             MAX_TOKEN_FAILURE_ATTEMPTS, LOCKOUT_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
@@ -549,6 +705,11 @@ class OAuthFlowState:
     valid_client_token_limiter: SlidingWindowLimiter = field(
         default_factory=lambda: SlidingWindowLimiter(
             MAX_TOKEN_FAILURE_ATTEMPTS, LOCKOUT_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
+        )
+    )
+    public_client_token_limiter: SlidingWindowLimiter = field(
+        default_factory=lambda: SlidingWindowLimiter(
+            MAX_PUBLIC_CLIENT_FAILURE_ATTEMPTS, LOCKOUT_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
         )
     )
     invalid_client_revoke_limiter: SlidingWindowLimiter = field(
@@ -561,11 +722,17 @@ class OAuthFlowState:
             MAX_TOKEN_FAILURE_ATTEMPTS, LOCKOUT_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
         )
     )
+    public_client_revoke_limiter: SlidingWindowLimiter = field(
+        default_factory=lambda: SlidingWindowLimiter(
+            MAX_PUBLIC_CLIENT_FAILURE_ATTEMPTS, LOCKOUT_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
+        )
+    )
     register_limiter: SlidingWindowLimiter = field(
         default_factory=lambda: SlidingWindowLimiter(
             MAX_DCR_REGISTER_ATTEMPTS, DCR_RATE_WINDOW_SECONDS, max_keys=MAX_RATE_LIMIT_KEYS
         )
     )
+    pending_dcr_callers: dict[str, str] = field(default_factory=dict)
 
     @property
     def token_failure_limiter(self) -> SlidingWindowLimiter:
@@ -573,6 +740,9 @@ class OAuthFlowState:
 
     def is_locked_out(self, caller_key: str = "global") -> bool:
         return self.passphrase_limiter.is_limited(caller_key)
+
+    def allow_authorize_post(self, caller_key: str = "global") -> bool:
+        return self.authorize_post_limiter.consume_if_allowed(caller_key)
 
     def record_failed_attempt(self, caller_key: str = "global") -> bool:
         return self.passphrase_limiter.record(caller_key)
@@ -586,11 +756,17 @@ class OAuthFlowState:
     def record_invalid_client_token_failure(self, caller_key: str) -> bool:
         return self.invalid_client_token_limiter.record(caller_key)
 
-    def is_valid_client_token_limited(self, bucket_key: str) -> bool:
-        return self.valid_client_token_limiter.is_limited(bucket_key)
+    def is_valid_client_token_limited(self, bucket_key: str, *, is_public: bool = False) -> bool:
+        limiter = self.public_client_token_limiter if is_public else self.valid_client_token_limiter
+        return limiter.is_limited(bucket_key)
 
-    def record_valid_client_token_failure(self, bucket_key: str) -> bool:
-        return self.valid_client_token_limiter.record(bucket_key)
+    def record_valid_client_token_failure(self, bucket_key: str, *, is_public: bool = False) -> bool:
+        limiter = self.public_client_token_limiter if is_public else self.valid_client_token_limiter
+        return limiter.record(bucket_key)
+
+    def clear_valid_client_token_failures(self, bucket_key: str, *, is_public: bool = False) -> None:
+        limiter = self.public_client_token_limiter if is_public else self.valid_client_token_limiter
+        limiter.clear(bucket_key)
 
     def is_invalid_client_revoke_limited(self, caller_key: str) -> bool:
         return self.invalid_client_revoke_limiter.is_limited(caller_key)
@@ -598,11 +774,13 @@ class OAuthFlowState:
     def record_invalid_client_revoke_failure(self, caller_key: str) -> bool:
         return self.invalid_client_revoke_limiter.record(caller_key)
 
-    def is_valid_client_revoke_limited(self, bucket_key: str) -> bool:
-        return self.valid_client_revoke_limiter.is_limited(bucket_key)
+    def is_valid_client_revoke_limited(self, bucket_key: str, *, is_public: bool = False) -> bool:
+        limiter = self.public_client_revoke_limiter if is_public else self.valid_client_revoke_limiter
+        return limiter.is_limited(bucket_key)
 
-    def record_valid_client_revoke_failure(self, bucket_key: str) -> bool:
-        return self.valid_client_revoke_limiter.record(bucket_key)
+    def record_valid_client_revoke_failure(self, bucket_key: str, *, is_public: bool = False) -> bool:
+        limiter = self.public_client_revoke_limiter if is_public else self.valid_client_revoke_limiter
+        return limiter.record(bucket_key)
 
     def is_token_rate_limited(self, caller_key: str) -> bool:
         return self.invalid_client_token_limiter.is_limited(caller_key)
@@ -618,7 +796,7 @@ class OAuthFlowState:
         payload_dict = {
             **params,
             "jti": secrets.token_urlsafe(16),
-            "exp": time.time() + CSRF_NONCE_TTL_SECONDS,
+            "exp": time.monotonic() + CSRF_NONCE_TTL_SECONDS,
         }
         payload_bytes = json.dumps(payload_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
         payload_b64 = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
@@ -626,41 +804,46 @@ class OAuthFlowState:
         sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
         return f"{payload_b64}.{sig_b64}"
 
-    def pop_csrf_nonce(self, token: str) -> dict[str, Any] | None:
-        """Verify HMAC consent token and enforce single-use replay protection on POST."""
+    def consume_csrf_nonce(self, token: str) -> tuple[dict[str, Any] | None, bool]:
+        """Verify HMAC consent token and enforce single-use replay protection without evicting unexpired JTIs."""
         if "." not in token:
-            return None
+            return None, False
         payload_b64, sig_b64 = token.split(".", 1)
         expected_sig = hmac.new(self.hmac_secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
         expected_b64 = base64.urlsafe_b64encode(expected_sig).rstrip(b"=").decode("ascii")
         if not hmac.compare_digest(sig_b64, expected_b64):
-            return None
+            return None, False
 
         try:
             padded = payload_b64 + "=" * (-len(payload_b64) % 4)
             decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
         except Exception:
-            return None
+            return None, False
         if not isinstance(decoded, dict):
-            return None
+            return None, False
 
         jti = decoded.get("jti")
         exp = decoded.get("exp")
         if not isinstance(jti, str) or not isinstance(exp, (int, float)):
-            return None
-        now = time.time()
+            return None, False
+        now = time.monotonic()
         if float(exp) <= now:
-            return None
+            return None, False
 
         with self.lock:
             self.consumed_jtis = {k: v for k, v in self.consumed_jtis.items() if v > now}
             if jti in self.consumed_jtis:
-                return None
-            while len(self.consumed_jtis) >= MAX_CONSUMED_JTIS:
-                oldest = next(iter(self.consumed_jtis))
-                del self.consumed_jtis[oldest]
+                return None, False
+            if len(self.consumed_jtis) >= MAX_CONSUMED_JTIS:
+                # Fail closed rather than evicting unexpired JTIs and allowing replay.
+                return None, True
             self.consumed_jtis[jti] = float(exp)
 
+        return decoded, False
+
+    def pop_csrf_nonce(self, token: str) -> dict[str, Any] | None:
+        """Verify HMAC consent token and enforce single-use replay protection on POST."""
+        decoded, _ = self.consume_csrf_nonce(token)
         return decoded
 
     def create_auth_code(self, data: dict[str, Any]) -> str:
@@ -683,32 +866,43 @@ class OAuthFlowState:
                 return None
             return rec
 
-    def stage_pending_dcr_client(self, record: dict[str, Any]) -> None:
+    def _prune_pending_dcr(self, now: float) -> dict[str, dict[str, Any]]:
+        active = {k: v for k, v in self.pending_dcr_clients.items() if v["expires_at"] > now}
+        self.pending_dcr_callers = {
+            k: v for k, v in self.pending_dcr_callers.items() if k in active
+        }
+        return active
+
+    def stage_pending_dcr_client(self, record: dict[str, Any], *, caller_key: str = "unknown") -> None:
         now = time.monotonic()
         client_id = str(record["client_id"])
         with self.lock:
-            active = {k: v for k, v in self.pending_dcr_clients.items() if v["expires_at"] > now}
+            active = self._prune_pending_dcr(now)
+            same_caller = [k for k in active if self.pending_dcr_callers.get(k) == caller_key]
+            while len(same_caller) >= MAX_PENDING_DCR_PER_CALLER:
+                oldest_caller_id = same_caller.pop(0)
+                active.pop(oldest_caller_id, None)
+                self.pending_dcr_callers.pop(oldest_caller_id, None)
             while len(active) >= MAX_PENDING_DCR_CLIENTS:
                 oldest = next(iter(active))
                 del active[oldest]
+                self.pending_dcr_callers.pop(oldest, None)
             active[client_id] = {**record, "expires_at": now + PENDING_DCR_TTL_SECONDS}
             self.pending_dcr_clients = active
+            self.pending_dcr_callers[client_id] = caller_key
 
     def get_pending_dcr_client(self, client_id: str) -> dict[str, Any] | None:
         now = time.monotonic()
         with self.lock:
-            self.pending_dcr_clients = {
-                k: v for k, v in self.pending_dcr_clients.items() if v["expires_at"] > now
-            }
+            self.pending_dcr_clients = self._prune_pending_dcr(now)
             rec = self.pending_dcr_clients.get(client_id)
             return dict(rec) if rec is not None else None
 
     def pop_pending_dcr_client(self, client_id: str) -> dict[str, Any] | None:
         now = time.monotonic()
         with self.lock:
-            self.pending_dcr_clients = {
-                k: v for k, v in self.pending_dcr_clients.items() if v["expires_at"] > now
-            }
+            self.pending_dcr_clients = self._prune_pending_dcr(now)
+            self.pending_dcr_callers.pop(client_id, None)
             return self.pending_dcr_clients.pop(client_id, None)
 
 
@@ -820,7 +1014,7 @@ class HostSecurityASGIWrapper:
                     if (
                         parsed_origin.username is not None
                         or parsed_origin.password is not None
-                        or parsed_origin.path not in ("", "/")
+                        or parsed_origin.path != ""
                         or parsed_origin.query != ""
                         or parsed_origin.fragment != ""
                     ):
@@ -830,7 +1024,12 @@ class HostSecurityASGIWrapper:
                         return
 
             acrm = request.headers.get("access-control-request-method")
-            if origin is not None and scope.get("method") == "OPTIONS" and acrm is not None:
+            if (
+                origin is not None
+                and not _has_unsafe_header_chars(origin)
+                and scope.get("method") == "OPTIONS"
+                and acrm is not None
+            ):
                 if acrm.strip().upper() not in CORS_ALLOW_METHODS_SET:
                     self._emit_reject(status_code=405, reason="disallowed_cors_method", scope=scope)
                     response = Response("Disallowed CORS preflight method", status_code=405)
@@ -850,7 +1049,7 @@ class HostSecurityASGIWrapper:
                 await response(scope, receive, send)
                 return
 
-            if origin is None:
+            if origin is None or _has_unsafe_header_chars(origin):
                 await self.app(scope, receive, send)
                 return
 
@@ -877,6 +1076,12 @@ def _normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address 
     return parsed
 
 
+def _format_caller_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    if isinstance(ip, ipaddress.IPv6Address) and not ip.is_loopback:
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
+
+
 def _caller_key(request: Request) -> str:
     """Identify caller key; trust proxy headers strictly when socket peer is loopback."""
     if not request.client or not request.client.host:
@@ -885,52 +1090,94 @@ def _caller_key(request: Request) -> str:
     if peer_ip is None:
         return "unknown"
     if not peer_ip.is_loopback:
-        return str(peer_ip)
+        return _format_caller_ip(peer_ip)
 
-    ts_user = request.headers.get("tailscale-user-login")
-    if ts_user is not None:
-        cleaned = ts_user.strip()
-        if 1 <= len(cleaned) <= 128 and not any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    ts_headers = request.headers.getlist("tailscale-user-login")
+    if len(ts_headers) == 1:
+        cleaned = ts_headers[0].strip()
+        if 1 <= len(cleaned) <= 128 and not any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
+        ):
             return f"ts:{cleaned.lower()}"
 
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        tokens = [part.strip() for part in xff.split(",") if part.strip()]
-        if tokens:
-            proxied = _normalize_ip(tokens[-1])
+    xff_headers = request.headers.getlist("x-forwarded-for")
+    if xff_headers:
+        parts: list[str] = []
+        for xff in xff_headers:
+            parts.extend(xff.split(","))
+        if parts:
+            rightmost = parts[-1].strip()
+            if not rightmost:
+                return "loopback"
+            proxied = _normalize_ip(rightmost)
             if proxied is not None:
-                return str(proxied)
+                return _format_caller_ip(proxied)
 
     return "loopback"
 
 
+def _has_reserved_oauth_query_params(query: str) -> bool:
+    return any(
+        key in RESERVED_OAUTH_CALLBACK_PARAMS
+        for key, _ in parse_qsl(query, keep_blank_values=True)
+    )
+
+
+def _parse_redirect_port(parsed: Any) -> tuple[int | None, bool]:
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, False
+    if port == 0:
+        return None, False
+    return port, True
+
+
 def _is_allowed_static_redirect_uri(redirect_uri: str) -> bool:
     """Strictly validate static client redirect_uri against Google Connected Apps & localhost."""
-    if not redirect_uri:
+    if not redirect_uri or _has_unsafe_header_chars(redirect_uri):
         return False
     parsed = urlsplit(redirect_uri)
     if parsed.fragment or parsed.username is not None or parsed.password is not None:
         return False
+    if _has_reserved_oauth_query_params(parsed.query):
+        return False
+    port, valid_port = _parse_redirect_port(parsed)
+    if not valid_port:
+        return False
     hostname = (parsed.hostname or "").lower()
     if parsed.scheme == "https":
-        return hostname in ALLOWED_GOOGLE_REDIRECT_HOSTS and parsed.port in (None, 443)
+        return hostname in ALLOWED_GOOGLE_REDIRECT_HOSTS and port in (None, 443)
     if parsed.scheme == "http":
         return hostname in ALLOWED_LOCAL_REDIRECT_HOSTS
     return False
 
 
 def _is_valid_dcr_redirect_uri(redirect_uri: str, config: ServerConfig) -> bool:
-    """Validate DCR redirect_uri: https:// (excluding self-redirect loop) or http://localhost|127.0.0.1."""
-    if not redirect_uri or len(redirect_uri) > 1024 or any(ch.isspace() for ch in redirect_uri):
+    """Validate DCR redirect_uri: https:// (excluding self-redirect loop) or http://localhost|127.0.0.1|[::1]."""
+    if not redirect_uri or len(redirect_uri) > 1024 or _has_unsafe_header_chars(redirect_uri):
         return False
     parsed = urlsplit(redirect_uri)
     if parsed.fragment or parsed.username is not None or parsed.password is not None:
+        return False
+    if _has_reserved_oauth_query_params(parsed.query):
+        return False
+    port, valid_port = _parse_redirect_port(parsed)
+    if not valid_port:
         return False
     hostname = (parsed.hostname or "").lower()
     if not hostname:
         return False
     if parsed.scheme == "https":
-        return parsed.netloc.lower() != config.public_host
+        host_norm = f"[{hostname}]" if ":" in hostname else hostname
+        if port not in (None, 443):
+            host_norm = f"{host_norm}:{port}"
+        public_host_norm = config.public_host.lower()
+        if public_host_norm.endswith(":443") and ":" not in public_host_norm[:-4]:
+            public_host_norm = public_host_norm[:-4]
+        elif public_host_norm.endswith("]:443"):
+            public_host_norm = public_host_norm[:-4]
+        return host_norm != public_host_norm
     if parsed.scheme == "http":
         return hostname in ALLOWED_LOCAL_REDIRECT_HOSTS
     return False
@@ -938,7 +1185,12 @@ def _is_valid_dcr_redirect_uri(redirect_uri: str, config: ServerConfig) -> bool:
 
 def _append_query_params(url: str, params: dict[str, str]) -> str:
     parsed = urlsplit(url)
-    existing = parse_qsl(parsed.query, keep_blank_values=True)
+    blocked = set(params.keys()) | RESERVED_OAUTH_CALLBACK_PARAMS
+    existing = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k not in blocked
+    ]
     merged = existing + list(params.items())
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(merged), ""))
 
@@ -1114,6 +1366,10 @@ def _authenticate_client(
         if used_basic or post_secret is not None:
             return None
         return client_id
+    if auth_method == "client_secret_basic" and not used_basic:
+        return None
+    if auth_method == "client_secret_post" and (used_basic or post_secret is None):
+        return None
 
     secret_hash = dcr_client.get("client_secret_hash")
     if not isinstance(secret_hash, str) or not client_secret:
@@ -1121,6 +1377,15 @@ def _authenticate_client(
     if not secrets.compare_digest(_sha256_hex(client_secret), secret_hash):
         return None
     return client_id
+
+
+def _is_public_dcr_client(client_id: str, config: ServerConfig, store: TokenStore) -> bool:
+    if secrets.compare_digest(client_id, config.oauth_client_id):
+        return False
+    dcr_client = store.get_registered_client(client_id)
+    if dcr_client is None:
+        return False
+    return str(dcr_client.get("token_endpoint_auth_method", "none")) == "none"
 
 
 def _render_consent_html(
@@ -1244,6 +1509,7 @@ def register_oauth_routes(
                 "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
                 "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
+                "revocation_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
                 "code_challenge_methods_supported": ["S256"],
                 "scopes_supported": list(SUPPORTED_SCOPES),
                 "authorization_response_iss_parameter_supported": True,
@@ -1335,7 +1601,8 @@ def register_oauth_routes(
                 "grant_types": list(dict.fromkeys(raw_grant_types)),
                 "client_secret_hash": client_secret_hash,
                 "created_at": now_ts,
-            }
+            },
+            caller_key=caller,
         )
         _emit_audit("OAUTH_DCR_STAGED", client_id=client_id, auth_method=auth_method)
 
@@ -1386,7 +1653,7 @@ def register_oauth_routes(
 
             if response_type != "code":
                 return _oauth_error_json("unsupported_response_type", "response_type must be 'code'.", 400)
-            if code_challenge_method != "S256" or not PKCE_CHALLENGE_RE.match(code_challenge):
+            if code_challenge_method != "S256" or not PKCE_CHALLENGE_RE.fullmatch(code_challenge):
                 return _oauth_error_json("invalid_request", "Valid PKCE S256 code_challenge is required.", 400)
             requested_scopes = _parse_and_validate_scopes(scope)
             if requested_scopes is None:
@@ -1419,6 +1686,14 @@ def register_oauth_routes(
             )
 
         # POST /oauth/authorize
+        if not state.allow_authorize_post(caller):
+            _emit_audit("OAUTH_AUTHORIZE_RATE_LIMITED")
+            return _oauth_error_json(
+                "too_many_requests",
+                "Too many authorization submissions.",
+                429,
+                extra_headers={"Retry-After": str(AUTHORIZE_POST_WINDOW_SECONDS)},
+            )
         if state.is_locked_out(caller):
             _emit_audit("OAUTH_LOCKOUT")
             return _oauth_error_json(
@@ -1433,7 +1708,15 @@ def register_oauth_routes(
             return form_err
         assert form is not None
         nonce = form.get("csrf_nonce", "")
-        ctx = state.pop_csrf_nonce(nonce)
+        ctx, cap_exceeded = state.consume_csrf_nonce(nonce)
+        if cap_exceeded:
+            _emit_audit("OAUTH_CSRF_CAPACITY_LIMITED")
+            return _oauth_error_json(
+                "too_many_requests",
+                "Authorization service temporarily busy.",
+                429,
+                extra_headers={"Retry-After": str(CSRF_NONCE_TTL_SECONDS)},
+            )
         if ctx is None:
             return _oauth_error_json("invalid_request", "Invalid or expired authorization session.", 400)
 
@@ -1546,8 +1829,9 @@ def register_oauth_routes(
                 extra_headers={"WWW-Authenticate": 'Basic realm="gemini-local-mcp"'},
             )
 
+        is_public_dcr = _is_public_dcr_client(client_id, config, store)
         valid_bucket = f"valid:{client_id}:{caller}"
-        if state.is_valid_client_token_limited(valid_bucket):
+        if state.is_valid_client_token_limited(valid_bucket, is_public=is_public_dcr):
             _emit_audit("OAUTH_TOKEN_RATE_LIMITED", bucket="valid_client", client_id=client_id)
             return _oauth_error_json(
                 "too_many_requests",
@@ -1560,7 +1844,7 @@ def register_oauth_routes(
         grant_type = form.get("grant_type", "")
         if grant_type == "authorization_code":
             if "authorization_code" not in allowed_grants:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 return _oauth_error_json(
                     "unauthorized_client",
                     "Client is not authorized for authorization_code grant.",
@@ -1573,20 +1857,20 @@ def register_oauth_routes(
 
             rec = state.pop_auth_code(code)
             if rec is None:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 _emit_audit("OAUTH_TOKEN_REJECTED", reason="invalid_code")
                 return _oauth_error_json("invalid_grant", "Invalid or expired authorization code.", 400)
             if not secrets.compare_digest(str(rec["client_id"]), client_id):
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 return _oauth_error_json("invalid_grant", "Authorization code client mismatch.", 400)
             if rec["redirect_uri"] != redirect_uri:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 return _oauth_error_json("invalid_grant", "redirect_uri mismatch.", 400)
             if resource and resource != rec["resource"]:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 return _oauth_error_json("invalid_target", "Resource mismatch.", 400)
-            if not PKCE_VERIFIER_RE.match(code_verifier):
-                state.record_valid_client_token_failure(valid_bucket)
+            if not PKCE_VERIFIER_RE.fullmatch(code_verifier):
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 return _oauth_error_json("invalid_grant", "Invalid PKCE code_verifier.", 400)
 
             computed = (
@@ -1595,7 +1879,7 @@ def register_oauth_routes(
                 .decode("ascii")
             )
             if not secrets.compare_digest(computed, str(rec["code_challenge"])):
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 _emit_audit("OAUTH_TOKEN_REJECTED", reason="pkce_mismatch")
                 return _oauth_error_json("invalid_grant", "PKCE verification failed.", 400)
 
@@ -1606,6 +1890,7 @@ def register_oauth_routes(
                 resource=str(rec["resource"]),
                 issue_refresh_token=issue_refresh,
             )
+            state.clear_valid_client_token_failures(valid_bucket, is_public=is_public_dcr)
             _emit_audit("OAUTH_TOKEN_ISSUED", client_id=client_id, grant_type="authorization_code")
             token_payload: dict[str, Any] = {
                 "access_token": access_token,
@@ -1623,7 +1908,7 @@ def register_oauth_routes(
 
         if grant_type == "refresh_token":
             if "refresh_token" not in allowed_grants:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 _emit_audit("OAUTH_TOKEN_REJECTED", reason="refresh_not_allowed", client_id=client_id)
                 return _oauth_error_json(
                     "unauthorized_client",
@@ -1634,13 +1919,13 @@ def register_oauth_routes(
             resource = form.get("resource", "")
             raw_scope = form.get("scope", "").strip()
             if not refresh_tok:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 return _oauth_error_json("invalid_request", "Missing refresh_token.", 400)
             requested_scopes: list[str] | None = None
             if raw_scope:
                 requested_scopes = _parse_and_validate_scopes(raw_scope)
                 if requested_scopes is None:
-                    state.record_valid_client_token_failure(valid_bucket)
+                    state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                     return _oauth_error_json(
                         "invalid_scope",
                         f"Supported scopes: {', '.join(SUPPORTED_SCOPES)}.",
@@ -1654,7 +1939,7 @@ def register_oauth_routes(
                     requested_scopes=requested_scopes,
                 )
             except ScopeEscalationError:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 _emit_audit("OAUTH_TOKEN_REJECTED", reason="scope_escalation", client_id=client_id)
                 return _oauth_error_json(
                     "invalid_scope",
@@ -1662,10 +1947,11 @@ def register_oauth_routes(
                     400,
                 )
             if refreshed is None:
-                state.record_valid_client_token_failure(valid_bucket)
+                state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
                 _emit_audit("OAUTH_TOKEN_REJECTED", reason="invalid_refresh_token")
                 return _oauth_error_json("invalid_grant", "Invalid or expired refresh_token.", 400)
             access_token, same_refresh_token, expires_in, scopes = refreshed
+            state.clear_valid_client_token_failures(valid_bucket, is_public=is_public_dcr)
             _emit_audit("OAUTH_TOKEN_REFRESHED", client_id=client_id)
             return JSONResponse(
                 {
@@ -1679,7 +1965,7 @@ def register_oauth_routes(
                 headers=NO_STORE_HEADERS,
             )
 
-        state.record_valid_client_token_failure(valid_bucket)
+        state.record_valid_client_token_failure(valid_bucket, is_public=is_public_dcr)
         return _oauth_error_json("unsupported_grant_type", "Unsupported grant_type.", 400)
 
     @mcp.custom_route("/oauth/revoke", methods=["POST"])
@@ -1709,8 +1995,9 @@ def register_oauth_routes(
                 extra_headers={"WWW-Authenticate": 'Basic realm="gemini-local-mcp"'},
             )
 
+        is_public_dcr = _is_public_dcr_client(client_id, config, store)
         valid_bucket = f"valid:{client_id}:{caller}"
-        if state.is_valid_client_revoke_limited(valid_bucket):
+        if state.is_valid_client_revoke_limited(valid_bucket, is_public=is_public_dcr):
             _emit_audit("OAUTH_REVOKE_RATE_LIMITED", bucket="valid_client", client_id=client_id)
             return _oauth_error_json(
                 "too_many_requests",
@@ -1721,7 +2008,7 @@ def register_oauth_routes(
 
         token = form.get("token", "")
         if not token:
-            state.record_valid_client_revoke_failure(valid_bucket)
+            state.record_valid_client_revoke_failure(valid_bucket, is_public=is_public_dcr)
             return _oauth_error_json("invalid_request", "Missing token parameter.", 400)
 
         revoked = await store.revoke_token_async(token=token, client_id=client_id)

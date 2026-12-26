@@ -33,12 +33,27 @@ jobs:
             python-version: "3.14"
           - os: macos-latest
             python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.14"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      - name: Install ripgrep
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install ripgrep
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install ripgrep -y --no-progress
+
+      - name: Install ripgrep
+        if: runner.os == 'macOS'
+        run: brew install ripgrep
 
       - name: Set up uv and Python ${{ matrix.python-version }}
         uses: astral-sh/setup-uv@v10.4.2
@@ -56,9 +71,29 @@ jobs:
         run: uv run --no-sync pyright
 
       - name: Run Pytest suite
-        run: uv run --no-sync pytest -v
+        run: uv run --no-sync pytest -v -W default -W error::ResourceWarning
 
-      - name: Validate PowerShell launcher AST syntax
+      - name: Validate PowerShell 5.1 launcher AST syntax and CRLF endings
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $errors = $null
+          $tokens = $null
+          foreach ($script in @('start.ps1', 'install-tray-shortcut.ps1')) {
+            $resolved = Resolve-Path $script
+            [void][System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | Format-Table -AutoSize
+              throw "PowerShell 5.1 syntax error in $script"
+            }
+            $raw = [System.IO.File]::ReadAllText($resolved)
+            if ($raw -match "(?<!\r)\n") {
+              throw "$script contains bare LF line endings (expected CRLF)"
+            }
+          }
+          Write-Host "PowerShell 5.1 AST syntax and CRLF endings OK"
+
+      - name: Validate PowerShell 7+ launcher AST syntax
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -68,10 +103,10 @@ jobs:
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors)
             if ($errors.Count -gt 0) {
               $errors | Format-Table -AutoSize
-              throw "PowerShell syntax error in $script"
+              throw "PowerShell 7+ syntax error in $script"
             }
           }
-          Write-Host "PowerShell AST syntax OK"
+          Write-Host "PowerShell 7+ AST syntax OK"
 
       - name: Validate start.sh syntax and LF line endings
         if: runner.os != 'Windows'

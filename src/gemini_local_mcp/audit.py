@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
@@ -21,12 +22,79 @@ _PRINCIPAL_RESOLVED = False
 _ACTIVE_AUDIT_LOCK = threading.Lock()
 _ACTIVE_AUDIT_LOGGER: AuditLogger | None = None
 
+_SENSITIVE_AUDIT_KEYS = frozenset(
+    {
+        "token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "client_secret",
+        "passphrase",
+        "password",
+        "authorization",
+        "code",
+        "code_verifier",
+        "csrf_nonce",
+        "hmac_secret",
+        "api_key",
+        "private_key",
+    }
+)
+_SENSITIVE_AUDIT_SUFFIXES = ("_token", "_secret", "_passphrase", "_password", "_api_key")
+
+
+def _no_window_kwargs() -> dict[str, Any]:
+    """Return CREATE_NO_WINDOW creationflags on Windows to avoid console popups."""
+    if os.name == "nt":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", None)
+        if isinstance(flag, int):
+            return {"creationflags": flag}
+    return {}
+
+
+def _is_sensitive_audit_key(key: str) -> bool:
+    lowered = key.lower()
+    return lowered in _SENSITIVE_AUDIT_KEYS or lowered.endswith(_SENSITIVE_AUDIT_SUFFIXES)
+
+
+def _sanitize_audit_fields(value: Any) -> Any:
+    """Recursively redact sensitive keys from structured audit payloads."""
+    if isinstance(value, Mapping):
+        sanitized: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _is_sensitive_audit_key(k):
+                sanitized[k] = "[REDACTED]"
+            else:
+                sanitized[k] = _sanitize_audit_fields(v)
+        return sanitized
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_audit_fields(item) for item in value]
+    return value
+
+
+def _emit_acl_warning(path: Path, *, returncode: int | None = None, error: str | None = None) -> None:
+    """Emit ACL_LOCK_WARNING to stderr unless the active logger is running in stdio mode."""
+    with _ACTIVE_AUDIT_LOCK:
+        active = _ACTIVE_AUDIT_LOGGER
+    if active is not None and active.transport_mode == "stdio":
+        return
+    payload: dict[str, Any] = {
+        "ts": int(time.time()),
+        "event": "ACL_LOCK_WARNING",
+        "path": path.name,
+    }
+    if returncode is not None:
+        payload["returncode"] = returncode
+    if error is not None:
+        payload["error"] = error
+    print(json.dumps(payload, separators=(",", ":"), sort_keys=True, default=str), file=sys.stderr, flush=True)
+
 
 def _resolve_windows_principal() -> str:
     """Resolve and cache the current Windows principal for icacls ACL locks."""
     global _CACHED_WINDOWS_PRINCIPAL, _PRINCIPAL_RESOLVED
     with _PRINCIPAL_LOCK:
-        if _PRINCIPAL_RESOLVED and _CACHED_WINDOWS_PRINCIPAL is not None:
+        if _PRINCIPAL_RESOLVED and _CACHED_WINDOWS_PRINCIPAL:
             return _CACHED_WINDOWS_PRINCIPAL
         principal = ""
         try:
@@ -34,13 +102,14 @@ def _resolve_windows_principal() -> str:
                 ["whoami"],
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=5,
                 check=False,
+                **_no_window_kwargs(),
             )
             candidate = res.stdout.strip()
             if res.returncode == 0 and candidate:
                 principal = candidate
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
         if not principal:
             domain = os.environ.get("USERDOMAIN", "").strip()
@@ -49,8 +118,9 @@ def _resolve_windows_principal() -> str:
                 principal = f"{domain}\\{username}"
             else:
                 principal = username
-        _CACHED_WINDOWS_PRINCIPAL = principal
-        _PRINCIPAL_RESOLVED = True
+        if principal:
+            _CACHED_WINDOWS_PRINCIPAL = principal
+            _PRINCIPAL_RESOLVED = True
         return principal
 
 
@@ -61,22 +131,25 @@ def _restrict_file_permissions(path: Path) -> None:
     if os.name == "nt":
         principal = _resolve_windows_principal()
         if principal:
-            res = subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            try:
+                res = subprocess.run(
+                    ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
+                    check=False,
+                    timeout=5,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **_no_window_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                _emit_acl_warning(path, error=type(exc).__name__)
+                return
             if res.returncode != 0:
-                payload = {
-                    "ts": int(time.time()),
-                    "event": "ACL_LOCK_WARNING",
-                    "path": path.name,
-                    "returncode": res.returncode,
-                }
-                print(json.dumps(payload, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+                _emit_acl_warning(path, returncode=res.returncode)
     elif hasattr(os, "chmod"):
-        os.chmod(path, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 class AclRotatingFileHandler(logging.handlers.RotatingFileHandler):
@@ -87,8 +160,17 @@ class AclRotatingFileHandler(logging.handlers.RotatingFileHandler):
         _restrict_file_permissions(Path(self.baseFilename))
         return stream
 
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except OSError:
+            pass
+
     def doRollover(self) -> None:
-        super().doRollover()
+        try:
+            super().doRollover()
+        except OSError:
+            return
         base = Path(self.baseFilename)
         _restrict_file_permissions(base)
         for idx in range(1, self.backupCount + 1):
@@ -132,11 +214,15 @@ class AuditLogger:
         return self._handler
 
     def log(self, event: str, **fields: Any) -> None:
-        payload: dict[str, Any] = {"ts": int(time.time()), "event": event, **fields}
+        payload: dict[str, Any] = {
+            "ts": int(time.time()),
+            "event": event,
+            **_sanitize_audit_fields(fields),
+        }
         rid = request_id_var.get()
         if rid is not None and "request_id" not in payload:
             payload["request_id"] = rid
-        line = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        line = json.dumps(payload, separators=(",", ":"), sort_keys=True, default=str)
 
         with self._lock:
             handler = self._get_or_create_handler()
@@ -179,8 +265,12 @@ def audit_log(event: str, **fields: Any) -> None:
     if active is not None:
         active.log(event, **fields)
         return
-    payload: dict[str, Any] = {"ts": int(time.time()), "event": event, **fields}
+    payload: dict[str, Any] = {
+        "ts": int(time.time()),
+        "event": event,
+        **_sanitize_audit_fields(fields),
+    }
     rid = request_id_var.get()
     if rid is not None and "request_id" not in payload:
         payload["request_id"] = rid
-    print(json.dumps(payload, separators=(",", ":"), sort_keys=True), file=sys.stderr, flush=True)
+    print(json.dumps(payload, separators=(",", ":"), sort_keys=True, default=str), file=sys.stderr, flush=True)
